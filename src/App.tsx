@@ -138,8 +138,14 @@ export default function App() {
               localPlayerId={session.player.id}
               players={players}
               groupSpark={roomState.groupSpark}
+              completedLandmarks={roomState.completedLandmarks}
+              activeChallenge={roomState.activeChallenge}
               quality={quality}
               onPositionUpdate={handlePositionUpdate}
+              onStartChallenge={(c) => clientRef.current?.startChallenge(c)}
+              onCastVote={(idx) => clientRef.current?.castVote(idx)}
+              onResolveNow={() => clientRef.current?.resolveNow()}
+              onCloseChallenge={() => clientRef.current?.closeChallenge()}
               onBackToCities={() => clientRef.current?.setStage('select')}
             />
           </Suspense>

@@ -1,23 +1,37 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { ArrowLeft, ExternalLink, MapPin, Sparkles, Compass } from 'lucide-react';
+import {
+  ArrowLeft,
+  ExternalLink,
+  MapPin,
+  Sparkles,
+  Compass,
+  CheckCircle2,
+} from 'lucide-react';
 import type {
+  ChallengeState,
   Destination,
+  LandmarkItem,
   PlayerState,
   QualitySettings,
 } from '../types/game';
 import { getRouteX } from '../data/destinations';
+import { buildChallengeForLandmark } from '../data/challenges';
+import ChallengeModal from './ChallengeModal';
 import { buildTerrainAndPath, getTerrainHeight, WALK_BOUND_X, WALK_BOUND_Z } from '../world/terrain';
 import { buildSkyAndAtmosphere } from '../world/skyShader';
 import { createRenderPipeline } from '../world/renderPipeline';
 import { buildWaterSystem } from '../world/water';
 import { buildVegetationAndProps } from '../world/vegetationAndProps';
+import { buildLandmarks } from '../world/landmarks';
 
 interface World3DViewProps {
   destination: Destination;
   localPlayerId: string;
   players: PlayerState[];
   groupSpark: number;
+  completedLandmarks: string[];
+  activeChallenge: ChallengeState | null;
   quality: QualitySettings;
   onPositionUpdate: (
     x: number,
@@ -26,20 +40,45 @@ interface World3DViewProps {
     vy: number,
     facing: number
   ) => void;
+  onStartChallenge: (challenge: Omit<ChallengeState, 'votes' | 'resolved'>) => void;
+  onCastVote: (optionIndex: number) => void;
+  onResolveNow: () => void;
+  onCloseChallenge: () => void;
   onBackToCities: () => void;
 }
 
 export default function World3DView({
   destination,
+  localPlayerId,
+  players,
   groupSpark,
+  completedLandmarks,
+  activeChallenge,
   quality,
   onPositionUpdate,
+  onStartChallenge,
+  onCastVote,
+  onResolveNow,
+  onCloseChallenge,
   onBackToCities,
 }: World3DViewProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(true);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [nearbyLandmark, setNearbyLandmark] = useState<LandmarkItem | null>(null);
+  const nearbyRef = useRef<LandmarkItem | null>(null);
+  const completedRef = useRef<string[]>(completedLandmarks);
+  const activeChallengeRef = useRef<ChallengeState | null>(activeChallenge);
   const keysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    completedRef.current = completedLandmarks;
+  }, [completedLandmarks]);
+
+  useEffect(() => {
+    activeChallengeRef.current = activeChallenge;
+    if (activeChallenge) keysRef.current.clear();
+  }, [activeChallenge]);
   const posRef = useRef({
     x: getRouteX(56),
     y: 0,
@@ -55,6 +94,7 @@ export default function World3DView({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (activeChallengeRef.current) return;
       const k = e.key.toLowerCase();
       if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
         e.preventDefault();
@@ -64,6 +104,11 @@ export default function World3DView({
         if (posRef.current.grounded) {
           posRef.current.vy = 6.8;
           posRef.current.grounded = false;
+        }
+      } else if (k === 'e' || k === 'enter') {
+        if (nearbyRef.current) {
+          e.preventDefault();
+          onStartChallenge(buildChallengeForLandmark(destination, nearbyRef.current));
         }
       }
     };
@@ -78,7 +123,7 @@ export default function World3DView({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [destination, onStartChallenge]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -129,6 +174,12 @@ export default function World3DView({
       destination.biome,
       look,
       destination.accent
+    );
+    const landmarksApi = buildLandmarks(
+      scene,
+      destination.landmarks,
+      destination.accent,
+      hasWater
     );
 
     // Lighting derived from time of day & sun direction
@@ -253,6 +304,7 @@ export default function World3DView({
     let animId = 0;
     let lastTime = performance.now();
     let frameAvg = 16.6;
+    let lastNearId: string | null = null;
 
     const tick = (now: number) => {
       animId = requestAnimationFrame(tick);
@@ -278,14 +330,16 @@ export default function World3DView({
         handleResize();
       }
 
-      // Movement
+      // Movement (ignored while modal is open)
       let ix = 0;
       let iz = 0;
-      const keys = keysRef.current;
-      if (keys.has('w') || keys.has('arrowup')) iz -= 1;
-      if (keys.has('s') || keys.has('arrowdown')) iz += 1;
-      if (keys.has('a') || keys.has('arrowleft')) ix -= 1;
-      if (keys.has('d') || keys.has('arrowright')) ix += 1;
+      if (!activeChallengeRef.current) {
+        const keys = keysRef.current;
+        if (keys.has('w') || keys.has('arrowup')) iz -= 1;
+        if (keys.has('s') || keys.has('arrowdown')) iz += 1;
+        if (keys.has('a') || keys.has('arrowleft')) ix -= 1;
+        if (keys.has('d') || keys.has('arrowright')) ix += 1;
+      }
       const mag = Math.hypot(ix, iz);
       if (mag > 1) {
         ix /= mag;
@@ -343,9 +397,31 @@ export default function World3DView({
       camera.position.set(camX, camY, camZ);
       camera.lookAt(pos.x, pos.y + 1.4, pos.z);
 
+      // Proximity check against beacons (~3.5 units)
+      let closest: LandmarkItem | null = null;
+      let closestDist = Infinity;
+      for (const ent of landmarksApi.entities) {
+        const d = Math.hypot(pos.x - ent.x, pos.z - ent.z);
+        if (d < 3.6 && d < closestDist) {
+          closest = ent.data;
+          closestDist = d;
+        }
+      }
+      const nextNearId = closest ? closest.id : null;
+      if (nextNearId !== lastNearId) {
+        lastNearId = nextNearId;
+        nearbyRef.current = closest;
+        setNearbyLandmark(closest);
+      }
+
       sky.updateSky(dt, timeSec);
       water.updateWater(dt, timeSec);
       veg.updateProps(timeSec, pos.x, pos.z);
+      landmarksApi.updateLandmarks(
+        timeSec,
+        nextNearId,
+        new Set(completedRef.current)
+      );
       pipeline.render();
     };
     animId = requestAnimationFrame(tick);
@@ -367,6 +443,7 @@ export default function World3DView({
         ...terrain.disposables,
         ...water.disposables,
         ...veg.disposables,
+        ...landmarksApi.disposables,
       ]) {
         d.dispose();
       }
@@ -480,7 +557,64 @@ export default function World3DView({
           <Compass className="w-3.5 h-3.5 text-amber-400" />
           <span>WASD / Arrows to move - Drag to orbit - Scroll to zoom</span>
         </div>
+
+        {nearbyLandmark ? (
+          <div className="absolute bottom-3 right-3 sm:bottom-5 sm:right-5 z-20 max-w-[220px] sm:max-w-xs rounded-2xl bg-slate-950/92 border border-amber-400/60 backdrop-blur-md p-3 sm:p-4 shadow-xl space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono-badge font-semibold uppercase tracking-wider text-amber-400">
+                Beacon #{nearbyLandmark.number}
+              </span>
+              {completedLandmarks.includes(nearbyLandmark.id) && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
+                  <CheckCircle2 className="w-3 h-3" />
+                  Sparked
+                </span>
+              )}
+            </div>
+            <div className="text-xs sm:text-sm font-bold text-slate-100 leading-snug">
+              {nearbyLandmark.name}
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onStartChallenge(
+                    buildChallengeForLandmark(destination, nearbyLandmark)
+                  )
+                }
+                className="w-full min-h-11 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Press E to Spark
+              </button>
+              <a
+                href={nearbyLandmark.bookingUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full min-h-10 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium text-xs inline-flex items-center justify-center gap-1.5 transition"
+              >
+                View on Bucketlistt
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          </div>
+        ) : (
+          <div className="hidden sm:block absolute bottom-4 right-4 z-10 px-3 py-1.5 rounded-full bg-slate-950/75 border border-slate-800 text-xs text-slate-300 backdrop-blur-sm pointer-events-none">
+            Walk near a glowing beacon &amp; press E to spark Group Spark
+          </div>
+        )}
       </div>
+
+      {activeChallenge && (
+        <ChallengeModal
+          challenge={activeChallenge}
+          players={players}
+          localPlayerId={localPlayerId}
+          onVote={onCastVote}
+          onResolveNow={onResolveNow}
+          onClose={onCloseChallenge}
+        />
+      )}
     </div>
   );
 }
