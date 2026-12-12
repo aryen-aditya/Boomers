@@ -8,6 +8,7 @@ import {
   Compass,
   CheckCircle2,
   Navigation,
+  Camera,
 } from 'lucide-react';
 import type {
   ChallengeState,
@@ -18,6 +19,7 @@ import type {
 } from '../types/game';
 import { getRouteX } from '../data/destinations';
 import { buildChallengeForLandmark } from '../data/challenges';
+import { playSparkChime, playUnlockFanfare } from '../utils/sound';
 import ChallengeModal from './ChallengeModal';
 import TouchJoystick from './TouchJoystick';
 import MinimapHud from './MinimapHud';
@@ -33,6 +35,7 @@ import {
   createToonPlayerAvatar,
   type PlayerAvatarHandle,
 } from '../world/characters';
+import { buildParticlesAndWeather } from '../world/particlesAndWeather';
 
 interface World3DViewProps {
   destination: Destination;
@@ -41,6 +44,7 @@ interface World3DViewProps {
   groupSpark: number;
   completedLandmarks: string[];
   activeChallenge: ChallengeState | null;
+  muted: boolean;
   quality: QualitySettings;
   onPositionUpdate: (
     x: number,
@@ -63,6 +67,7 @@ export default function World3DView({
   groupSpark,
   completedLandmarks,
   activeChallenge,
+  muted,
   quality,
   onPositionUpdate,
   onStartChallenge,
@@ -74,7 +79,14 @@ export default function World3DView({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(true);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [introActive, setIntroActive] = useState(!quality.reducedMotion);
+  const [celebrating, setCelebrating] = useState(false);
   const [nearbyLandmark, setNearbyLandmark] = useState<LandmarkItem | null>(null);
+  const introTimerRef = useRef(quality.reducedMotion ? 0 : 2.5);
+  const particlesApiRef = useRef<ReturnType<typeof buildParticlesAndWeather> | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const prevSparkRef = useRef(groupSpark);
+  const prevCompletedCountRef = useRef(completedLandmarks.length);
   const [minimapPos, setMinimapPos] = useState({ x: getRouteX(56), z: 56 });
   const [offscreenArrow, setOffscreenArrow] = useState<{
     x: number;
@@ -96,6 +108,50 @@ export default function World3DView({
   useEffect(() => {
     playersRef.current = players;
   }, [players]);
+
+  useEffect(() => {
+    const prevSpark = prevSparkRef.current;
+    const prevCount = prevCompletedCountRef.current;
+    if (prevSpark < 70 && groupSpark >= 70) {
+      playUnlockFanfare(muted);
+      const p = posRef.current;
+      particlesApiRef.current?.triggerConfetti(p.x, p.y, p.z);
+      setCelebrating(true);
+      const t = setTimeout(() => setCelebrating(false), 3000);
+      prevSparkRef.current = groupSpark;
+      prevCompletedCountRef.current = completedLandmarks.length;
+      return () => clearTimeout(t);
+    } else if (completedLandmarks.length > prevCount) {
+      playSparkChime(muted);
+    }
+    prevSparkRef.current = groupSpark;
+    prevCompletedCountRef.current = completedLandmarks.length;
+    return undefined;
+  }, [groupSpark, completedLandmarks.length, muted]);
+
+  function handlePhotoMode() {
+    const canvas = rendererRef.current?.domElement;
+    if (!canvas) return;
+    const out = document.createElement('canvas');
+    out.width = canvas.width;
+    out.height = canvas.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(canvas, 0, 0);
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+    ctx.fillRect(0, out.height - 44, out.width, 44);
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = '700 18px Outfit, sans-serif';
+    ctx.fillText(
+      `Midnight Debuggers — Bucketlistt Co-op Explorer • ${destination.place}`,
+      18,
+      out.height - 16
+    );
+    const a = document.createElement('a');
+    a.download = `midnight-debuggers-${destination.id}.png`;
+    a.href = out.toDataURL('image/png');
+    a.click();
+  }
 
   useEffect(() => {
     completedRef.current = completedLandmarks;
@@ -166,12 +222,14 @@ export default function World3DView({
       renderer = new THREE.WebGLRenderer({
         antialias: false,
         powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
       });
     } catch {
       setWebglError('WebGL is unavailable in this browser.');
       setLoading(false);
       return undefined;
     }
+    rendererRef.current = renderer;
 
     const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
     let renderScale = quality.tier === 'low' ? 0.75 : 1.0;
@@ -208,6 +266,14 @@ export default function World3DView({
       hasWater
     );
     const npcsApi = buildInstancedNpcs(scene, hasWater);
+    const particlesApi = buildParticlesAndWeather(
+      scene,
+      destination.particleType,
+      quality.tier
+    );
+    particlesApiRef.current = particlesApi;
+    introTimerRef.current = quality.reducedMotion ? 0 : 2.5;
+    setIntroActive(!quality.reducedMotion);
 
     const localPlayer = playersRef.current.find((p) => p.id === localPlayerId);
     const localAvatar = createToonPlayerAvatar(
@@ -407,12 +473,16 @@ export default function World3DView({
           pos.y = groundY;
           pos.vy = 0;
           pos.grounded = true;
+          particlesApi.spawnPuff(pos.x, groundY, pos.z);
         }
       } else {
         pos.y += (groundY - pos.y) * Math.min(1, dt * 18);
       }
 
       const speed = Math.hypot(pos.vx, pos.vz);
+      if (speed > 2 && Math.random() < 0.14) {
+        particlesApi.spawnPuff(pos.x, pos.y, pos.z);
+      }
       if (speed > 0.35) {
         pos.facing = Math.atan2(pos.vx, pos.vz);
       }
@@ -472,21 +542,39 @@ export default function World3DView({
       sun.target.position.set(pos.x, pos.y, pos.z);
       sun.target.updateMatrixWorld();
 
-      // Damped camera + FOV widening when running
-      const targetFov = speed > 2 ? 59 : 54;
-      if (Math.abs(camera.fov - targetFov) > 0.05) {
-        camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6);
-        camera.updateProjectionMatrix();
+      const pFx = particlesApi.updateParticles(dt, timeSec);
+
+      // 2.5s Fly-in Intro or Damped Orbit Camera + Shake
+      if (introTimerRef.current > 0) {
+        introTimerRef.current = Math.max(0, introTimerRef.current - dt);
+        const t = 1 - introTimerRef.current / 2.5;
+        const ease = t * t * (3 - 2 * t);
+        camera.position.set(
+          pos.x * ease,
+          18 - ease * 11,
+          -40 + ease * (pos.z + 12.5 + 40)
+        );
+        camera.lookAt(pos.x, pos.y + 1.4, pos.z);
+        if (introTimerRef.current <= 0) setIntroActive(false);
+      } else {
+        const targetFov = speed > 2 ? 59 : 54;
+        if (Math.abs(camera.fov - targetFov) > 0.05) {
+          camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6);
+          camera.updateProjectionMatrix();
+        }
+        const { pitch, distance } = orbitRef.current;
+        const shakeX = pFx.shake ? (Math.random() - 0.5) * pFx.shake : 0;
+        const shakeY = pFx.shake ? (Math.random() - 0.5) * pFx.shake : 0;
+        const camX = pos.x + Math.sin(yaw) * Math.cos(pitch) * distance + shakeX;
+        const camZ = pos.z + Math.cos(yaw) * Math.cos(pitch) * distance;
+        const camY =
+          Math.max(
+            getTerrainHeight(camX, camZ, hasWater) + 1.2,
+            pos.y + 1.65 + Math.sin(pitch) * distance
+          ) + shakeY;
+        camera.position.lerp(new THREE.Vector3(camX, camY, camZ), Math.min(1, dt * 12));
+        camera.lookAt(pos.x, pos.y + 1.4, pos.z);
       }
-      const { pitch, distance } = orbitRef.current;
-      const camX = pos.x + Math.sin(yaw) * Math.cos(pitch) * distance;
-      const camZ = pos.z + Math.cos(yaw) * Math.cos(pitch) * distance;
-      const camY = Math.max(
-        getTerrainHeight(camX, camZ, hasWater) + 1.2,
-        pos.y + 1.65 + Math.sin(pitch) * distance
-      );
-      camera.position.lerp(new THREE.Vector3(camX, camY, camZ), Math.min(1, dt * 12));
-      camera.lookAt(pos.x, pos.y + 1.4, pos.z);
 
       // Project player name labels above heads (fade when occluded/behind camera)
       const cw = container.clientWidth;
@@ -593,10 +681,13 @@ export default function World3DView({
         ...veg.disposables,
         ...landmarksApi.disposables,
         ...npcsApi.disposables,
+        ...particlesApi.disposables,
         ...localAvatar.disposables,
       ]) {
         d.dispose();
       }
+      particlesApiRef.current = null;
+      rendererRef.current = null;
       renderer.dispose();
       if (dom.parentNode === container) {
         container.removeChild(dom);
@@ -752,6 +843,38 @@ export default function World3DView({
           <Compass className="w-3.5 h-3.5 text-amber-400" />
           <span>WASD / Arrows to move - Drag to orbit - Scroll to zoom</span>
         </div>
+
+        {/* Photo Mode Button */}
+        <button
+          type="button"
+          onClick={handlePhotoMode}
+          aria-label="Download PNG photo"
+          className="absolute top-3 left-3 md:top-12 z-20 min-h-11 px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 border border-slate-700 text-xs font-medium text-slate-100 inline-flex items-center gap-1.5 backdrop-blur-sm transition cursor-pointer"
+        >
+          <Camera className="w-4 h-4 text-amber-400" />
+          <span>Photo</span>
+        </button>
+
+        {/* Skippable 2.5s Fly-in Intro */}
+        {introActive && (
+          <button
+            type="button"
+            onClick={() => {
+              introTimerRef.current = 0;
+              setIntroActive(false);
+            }}
+            className="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 min-h-11 px-4 py-2 rounded-full bg-slate-950/90 border border-amber-400/60 text-xs font-semibold text-amber-300 shadow-xl cursor-pointer"
+          >
+            Skip Intro
+          </button>
+        )}
+
+        {/* 3s 70% Celebration Toast */}
+        {celebrating && (
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full bg-emerald-400 text-slate-950 font-bold text-xs sm:text-sm shadow-xl">
+            70% Group Spark Unlocked! Ready to book on Bucketlistt.
+          </div>
+        )}
 
         {nearbyLandmark ? (
           <div className="absolute bottom-3 right-3 sm:bottom-5 sm:right-5 z-20 max-w-[220px] sm:max-w-xs rounded-2xl bg-slate-950/92 border border-amber-400/60 backdrop-blur-md p-3 sm:p-4 shadow-xl space-y-2">

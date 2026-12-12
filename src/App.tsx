@@ -140,6 +140,7 @@ export default function App() {
               groupSpark={roomState.groupSpark}
               completedLandmarks={roomState.completedLandmarks}
               activeChallenge={roomState.activeChallenge}
+              muted={muted}
               quality={quality}
               onPositionUpdate={handlePositionUpdate}
               onStartChallenge={(c) => clientRef.current?.startChallenge(c)}
