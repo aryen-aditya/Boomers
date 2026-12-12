@@ -692,7 +692,15 @@ export const DESTINATIONS: Destination[] = RAW_PLACES.map((raw, idx) => {
     bookingUrl: buildBookingUrl(raw.citySlug),
     activities,
     landmarks,
-    look: BIOME_LOOK[raw.biome],
+    look: {
+      ...BIOME_LOOK[raw.biome],
+      sunAzimuth: BIOME_LOOK[raw.biome].sunAzimuth + ((idx % 7) - 3) * 0.08,
+      sunElevation: Math.max(
+        0.1,
+        Math.min(0.6, BIOME_LOOK[raw.biome].sunElevation + ((idx % 5) - 2) * 0.03)
+      ),
+      exposure: BIOME_LOOK[raw.biome].exposure + ((idx % 3) - 1) * 0.02,
+    },
   };
 });
 
