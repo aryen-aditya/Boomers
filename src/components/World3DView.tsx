@@ -7,6 +7,7 @@ import {
   Sparkles,
   Compass,
   CheckCircle2,
+  Navigation,
 } from 'lucide-react';
 import type {
   ChallengeState,
@@ -18,12 +19,20 @@ import type {
 import { getRouteX } from '../data/destinations';
 import { buildChallengeForLandmark } from '../data/challenges';
 import ChallengeModal from './ChallengeModal';
+import TouchJoystick from './TouchJoystick';
+import MinimapHud from './MinimapHud';
 import { buildTerrainAndPath, getTerrainHeight, WALK_BOUND_X, WALK_BOUND_Z } from '../world/terrain';
 import { buildSkyAndAtmosphere } from '../world/skyShader';
 import { createRenderPipeline } from '../world/renderPipeline';
 import { buildWaterSystem } from '../world/water';
 import { buildVegetationAndProps } from '../world/vegetationAndProps';
 import { buildLandmarks } from '../world/landmarks';
+import {
+  animateToonAvatar,
+  buildInstancedNpcs,
+  createToonPlayerAvatar,
+  type PlayerAvatarHandle,
+} from '../world/characters';
 
 interface World3DViewProps {
   destination: Destination;
@@ -66,10 +75,27 @@ export default function World3DView({
   const [loading, setLoading] = useState(true);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [nearbyLandmark, setNearbyLandmark] = useState<LandmarkItem | null>(null);
+  const [minimapPos, setMinimapPos] = useState({ x: getRouteX(56), z: 56 });
+  const [offscreenArrow, setOffscreenArrow] = useState<{
+    x: number;
+    y: number;
+    angle: number;
+    num: number;
+  } | null>(null);
   const nearbyRef = useRef<LandmarkItem | null>(null);
   const completedRef = useRef<string[]>(completedLandmarks);
   const activeChallengeRef = useRef<ChallengeState | null>(activeChallenge);
+  const playersRef = useRef<PlayerState[]>(players);
   const keysRef = useRef<Set<string>>(new Set());
+  const joystickRef = useRef({ x: 0, y: 0 });
+  const labelsContainerRef = useRef<HTMLDivElement | null>(null);
+  const isTouchDevice =
+    typeof window !== 'undefined' &&
+    ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+
+  useEffect(() => {
+    playersRef.current = players;
+  }, [players]);
 
   useEffect(() => {
     completedRef.current = completedLandmarks;
@@ -181,6 +207,21 @@ export default function World3DView({
       destination.accent,
       hasWater
     );
+    const npcsApi = buildInstancedNpcs(scene, hasWater);
+
+    const localPlayer = playersRef.current.find((p) => p.id === localPlayerId);
+    const localAvatar = createToonPlayerAvatar(
+      localPlayer?.color || '#f59e0b',
+      0
+    );
+    scene.add(localAvatar.root);
+
+    const remoteAvatars = new Map<string, { handle: PlayerAvatarHandle; labelEl: HTMLDivElement }>();
+    const localLabelEl = document.createElement('div');
+    localLabelEl.className =
+      'absolute px-2 py-0.5 rounded-full bg-amber-400/95 text-slate-950 text-[11px] font-bold shadow pointer-events-none whitespace-nowrap -translate-x-1/2 -translate-y-full';
+    localLabelEl.textContent = `${localPlayer?.name || 'You'} (You)`;
+    labelsContainerRef.current?.appendChild(localLabelEl);
 
     // Lighting derived from time of day & sun direction
     const hemi = new THREE.HemisphereLight(look.skyTop, look.groundColor, 0.9);
@@ -305,6 +346,7 @@ export default function World3DView({
     let lastTime = performance.now();
     let frameAvg = 16.6;
     let lastNearId: string | null = null;
+    const projVec = new THREE.Vector3();
 
     const tick = (now: number) => {
       animId = requestAnimationFrame(tick);
@@ -334,6 +376,8 @@ export default function World3DView({
       let ix = 0;
       let iz = 0;
       if (!activeChallengeRef.current) {
+        ix = joystickRef.current.x;
+        iz = joystickRef.current.y;
         const keys = keysRef.current;
         if (keys.has('w') || keys.has('arrowup')) iz -= 1;
         if (keys.has('s') || keys.has('arrowdown')) iz += 1;
@@ -368,13 +412,55 @@ export default function World3DView({
         pos.y += (groundY - pos.y) * Math.min(1, dt * 18);
       }
 
-      if (Math.hypot(pos.vx, pos.vz) > 0.35) {
+      const speed = Math.hypot(pos.vx, pos.vz);
+      if (speed > 0.35) {
         pos.facing = Math.atan2(pos.vx, pos.vz);
+      }
+
+      localAvatar.root.position.set(pos.x, pos.y, pos.z);
+      localAvatar.root.rotation.y = pos.facing;
+      animateToonAvatar(localAvatar, dt, timeSec, speed, pos.vy, pos.grounded);
+
+      // Sync remote players with smooth interpolation
+      const activeIds = new Set<string>();
+      for (const rp of playersRef.current) {
+        if (rp.id === localPlayerId) continue;
+        activeIds.add(rp.id);
+        let entry = remoteAvatars.get(rp.id);
+        if (!entry) {
+          const handle = createToonPlayerAvatar(rp.color, rp.name.length);
+          const labelEl = document.createElement('div');
+          labelEl.className =
+            'absolute px-2 py-0.5 rounded-full bg-slate-950/90 border border-slate-700 text-slate-100 text-[11px] font-semibold shadow pointer-events-none whitespace-nowrap -translate-x-1/2 -translate-y-full';
+          labelEl.textContent = rp.name;
+          labelsContainerRef.current?.appendChild(labelEl);
+          scene.add(handle.root);
+          entry = { handle, labelEl };
+          remoteAvatars.set(rp.id, entry);
+        }
+        const ry = getTerrainHeight(rp.x, rp.y, hasWater);
+        entry.handle.root.position.x += (rp.x - entry.handle.root.position.x) * 0.25;
+        entry.handle.root.position.y += (ry - entry.handle.root.position.y) * 0.25;
+        entry.handle.root.position.z += (rp.y - entry.handle.root.position.z) * 0.25;
+        const rSpeed = Math.hypot(rp.vx || 0, rp.vy || 0);
+        if (rSpeed > 0.35) {
+          entry.handle.root.rotation.y = Math.atan2(rp.vx, rp.vy);
+        }
+        animateToonAvatar(entry.handle, dt, timeSec, rSpeed, 0, true);
+      }
+      for (const [id, entry] of remoteAvatars.entries()) {
+        if (!activeIds.has(id)) {
+          scene.remove(entry.handle.root);
+          for (const d of entry.handle.disposables) d.dispose();
+          entry.labelEl.remove();
+          remoteAvatars.delete(id);
+        }
       }
 
       if (now - lastSyncRef.current > 95) {
         lastSyncRef.current = now;
         onPositionUpdate(pos.x, pos.z, pos.vx, pos.vz, pos.facing);
+        setMinimapPos({ x: pos.x, z: pos.z });
       }
 
       // Follow sun shadows with player
@@ -386,7 +472,12 @@ export default function World3DView({
       sun.target.position.set(pos.x, pos.y, pos.z);
       sun.target.updateMatrixWorld();
 
-      // Update camera
+      // Damped camera + FOV widening when running
+      const targetFov = speed > 2 ? 59 : 54;
+      if (Math.abs(camera.fov - targetFov) > 0.05) {
+        camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6);
+        camera.updateProjectionMatrix();
+      }
       const { pitch, distance } = orbitRef.current;
       const camX = pos.x + Math.sin(yaw) * Math.cos(pitch) * distance;
       const camZ = pos.z + Math.cos(yaw) * Math.cos(pitch) * distance;
@@ -394,17 +485,48 @@ export default function World3DView({
         getTerrainHeight(camX, camZ, hasWater) + 1.2,
         pos.y + 1.65 + Math.sin(pitch) * distance
       );
-      camera.position.set(camX, camY, camZ);
+      camera.position.lerp(new THREE.Vector3(camX, camY, camZ), Math.min(1, dt * 12));
       camera.lookAt(pos.x, pos.y + 1.4, pos.z);
 
-      // Proximity check against beacons (~3.5 units)
+      // Project player name labels above heads (fade when occluded/behind camera)
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      const updateLabel = (worldPos: THREE.Vector3, el: HTMLDivElement) => {
+        projVec.copy(worldPos);
+        projVec.y += 2.35;
+        projVec.project(camera);
+        if (projVec.z > 1 || projVec.z < -1) {
+          el.style.opacity = '0';
+          return;
+        }
+        const sx = (projVec.x * 0.5 + 0.5) * cw;
+        const sy = (-projVec.y * 0.5 + 0.5) * ch;
+        el.style.left = `${sx}px`;
+        el.style.top = `${sy}px`;
+        const distFade = Math.max(0.25, 1 - camera.position.distanceTo(worldPos) / 60);
+        el.style.opacity = String(distFade);
+      };
+      updateLabel(localAvatar.root.position, localLabelEl);
+      for (const entry of remoteAvatars.values()) {
+        updateLabel(entry.handle.root.position, entry.labelEl);
+      }
+
+      // Proximity check against beacons (~3.6 units) + offscreen arrow to nearest unsparked
+      const completedSet = new Set(completedRef.current);
       let closest: LandmarkItem | null = null;
       let closestDist = Infinity;
+      let nearestUnsparked: { x: number; y: number; z: number; num: number } | null = null;
+      let nearestUnsparkedDist = Infinity;
+
       for (const ent of landmarksApi.entities) {
         const d = Math.hypot(pos.x - ent.x, pos.z - ent.z);
         if (d < 3.6 && d < closestDist) {
           closest = ent.data;
           closestDist = d;
+        }
+        if (!completedSet.has(ent.data.id) && d < nearestUnsparkedDist) {
+          nearestUnsparkedDist = d;
+          nearestUnsparked = { x: ent.x, y: ent.y + 2.5, z: ent.z, num: ent.data.number };
         }
       }
       const nextNearId = closest ? closest.id : null;
@@ -414,14 +536,35 @@ export default function World3DView({
         setNearbyLandmark(closest);
       }
 
+      if (nearestUnsparked && nearestUnsparkedDist > 6) {
+        projVec.set(nearestUnsparked.x, nearestUnsparked.y, nearestUnsparked.z);
+        projVec.project(camera);
+        const behind = projVec.z > 1;
+        let nx = behind ? -projVec.x : projVec.x;
+        let ny = behind ? -projVec.y : projVec.y;
+        const onScreen = !behind && Math.abs(nx) <= 0.92 && Math.abs(ny) <= 0.92;
+        if (onScreen) {
+          setOffscreenArrow(null);
+        } else {
+          const ang = Math.atan2(-ny, nx);
+          const clampedX = Math.max(-0.86, Math.min(0.86, nx));
+          const clampedY = Math.max(-0.82, Math.min(0.82, ny));
+          setOffscreenArrow({
+            x: (clampedX * 0.5 + 0.5) * 100,
+            y: (-clampedY * 0.5 + 0.5) * 100,
+            angle: (ang * 180) / Math.PI + 90,
+            num: nearestUnsparked.num,
+          });
+        }
+      } else {
+        setOffscreenArrow(null);
+      }
+
       sky.updateSky(dt, timeSec);
       water.updateWater(dt, timeSec);
       veg.updateProps(timeSec, pos.x, pos.z);
-      landmarksApi.updateLandmarks(
-        timeSec,
-        nextNearId,
-        new Set(completedRef.current)
-      );
+      npcsApi.updateNpcs(dt, timeSec, pos.x, pos.z);
+      landmarksApi.updateLandmarks(timeSec, nextNearId, completedSet);
       pipeline.render();
     };
     animId = requestAnimationFrame(tick);
@@ -438,12 +581,19 @@ export default function World3DView({
       dom.removeEventListener('webglcontextrestored', onContextRestored);
       guiDispose?.();
       pipeline.dispose();
+      localLabelEl.remove();
+      for (const entry of remoteAvatars.values()) {
+        for (const d of entry.handle.disposables) d.dispose();
+        entry.labelEl.remove();
+      }
       for (const d of [
         ...sky.disposables,
         ...terrain.disposables,
         ...water.disposables,
         ...veg.disposables,
         ...landmarksApi.disposables,
+        ...npcsApi.disposables,
+        ...localAvatar.disposables,
       ]) {
         d.dispose();
       }
@@ -532,6 +682,51 @@ export default function World3DView({
           ref={mountRef}
           className="absolute inset-0 w-full h-full touch-game-surface cursor-grab active:cursor-grabbing"
         />
+
+        {/* Projected Player Name Labels */}
+        <div
+          ref={labelsContainerRef}
+          className="absolute inset-0 pointer-events-none overflow-hidden z-10"
+        />
+
+        {/* Off-screen Nearest Unsparked Beacon Arrow */}
+        {offscreenArrow && (
+          <div
+            className="absolute z-20 pointer-events-none -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-0.5"
+            style={{ left: `${offscreenArrow.x}%`, top: `${offscreenArrow.y}%` }}
+          >
+            <div
+              className="w-7 h-7 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow-lg"
+              style={{ transform: `rotate(${offscreenArrow.angle}deg)` }}
+            >
+              <Navigation className="w-4 h-4" />
+            </div>
+            <span className="px-1.5 py-0.5 rounded bg-slate-950/90 text-[10px] font-mono-badge font-bold text-amber-300">
+              #{offscreenArrow.num}
+            </span>
+          </div>
+        )}
+
+        {/* Minimap HUD */}
+        <MinimapHud
+          destination={destination}
+          completedLandmarks={completedLandmarks}
+          nearbyLandmarkId={nearbyLandmark?.id || null}
+          localPlayerId={localPlayerId}
+          localPos={minimapPos}
+          players={players}
+        />
+
+        {/* Touch Joystick (touch devices only) */}
+        {isTouchDevice && !activeChallenge && (
+          <div className="absolute bottom-3 left-3 z-20">
+            <TouchJoystick
+              onMove={(vec) => {
+                joystickRef.current = vec;
+              }}
+            />
+          </div>
+        )}
 
         {loading && (
           <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/90 backdrop-blur-sm gap-3">
