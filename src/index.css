@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+:root {
+  --dest-accent: #f59e0b;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    font-family: 'Outfit', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-display,
+  .font-mono-badge {
+    font-family: 'Space Grotesk', 'Outfit', system-ui, sans-serif;
+  }
+}
+
+.touch-game-surface {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
