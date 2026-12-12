@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import LobbyScreen from './components/LobbyScreen';
 import RoomHeader from './components/RoomHeader';
 import DestinationPicker from './components/DestinationPicker';
@@ -8,22 +8,34 @@ import {
   loadQualitySettings,
   saveQualitySettings,
 } from './utils/qualityManager';
-import {
-  PLAYER_COLORS,
-  createDefaultRoomState,
-  createPlayerId,
-  makeInitialPlayer,
-  applySelectPlace,
-} from './realtime/roomLogic';
+import { PLAYER_COLORS, createPlayerId } from './realtime/roomLogic';
+import { RoomClient } from './realtime/roomClient';
 import type { QualitySettings, RoomState } from './types/game';
 
+interface SessionInfo {
+  roomCode: string;
+  player: { id: string; name: string; color: string };
+}
+
 export default function App() {
-  const [localPlayerId, setLocalPlayerId] = useState<string | null>(null);
+  const [session, setSession] = useState<SessionInfo | null>(null);
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [muted, setMuted] = useState<boolean>(loadMuted);
   const [quality, setQuality] = useState<QualitySettings>(loadQualitySettings);
+  const clientRef = useRef<RoomClient | null>(null);
 
-  // Sync destination accent CSS variable
+  useEffect(() => {
+    if (!session) return undefined;
+    const client = new RoomClient(session.roomCode, session.player, (next) => {
+      setRoomState(next);
+    });
+    clientRef.current = client;
+    return () => {
+      client.destroy();
+      clientRef.current = null;
+    };
+  }, [session]);
+
   useEffect(() => {
     const dest = getDestinationByPlace(roomState?.selectedPlace || null);
     document.documentElement.style.setProperty('--dest-accent', dest.accent);
@@ -36,20 +48,15 @@ export default function App() {
     nickname: string;
     roomCode: string;
   }) {
-    const id = createPlayerId();
     const color =
       PLAYER_COLORS[Math.floor(Math.random() * PLAYER_COLORS.length)];
-    const player = makeInitialPlayer(id, nickname, color);
-    const room = createDefaultRoomState(roomCode, id);
-    room.stage = 'select';
-    room.players[id] = player;
-    setLocalPlayerId(id);
-    setRoomState(room);
+    const player = { id: createPlayerId(), name: nickname, color };
     playJoinBlip(muted);
+    setSession({ roomCode, player });
   }
 
   function handleLeave() {
-    setLocalPlayerId(null);
+    setSession(null);
     setRoomState(null);
   }
 
@@ -66,17 +73,23 @@ export default function App() {
     saveQualitySettings(next);
   }
 
-  function handleSelectPlace(placeName: string) {
-    playSelectBlip(muted);
-    setRoomState((prev) => (prev ? applySelectPlace(prev, 'select', placeName) : prev));
-  }
+  const handleSelectPlace = useCallback(
+    (placeName: string) => {
+      playSelectBlip(muted);
+      clientRef.current?.setStage('select', placeName);
+    },
+    [muted]
+  );
 
-  function handleEnterWorld(placeName: string) {
-    playSelectBlip(muted);
-    setRoomState((prev) => (prev ? applySelectPlace(prev, 'world', placeName) : prev));
-  }
+  const handleEnterWorld = useCallback(
+    (placeName: string) => {
+      playSelectBlip(muted);
+      clientRef.current?.setStage('world', placeName);
+    },
+    [muted]
+  );
 
-  if (!roomState || !localPlayerId) {
+  if (!session || !roomState) {
     return <LobbyScreen onEnterRoom={handleEnterRoom} />;
   }
 
@@ -87,7 +100,7 @@ export default function App() {
       <RoomHeader
         roomCode={roomState.code}
         hostId={roomState.hostId}
-        localPlayerId={localPlayerId}
+        localPlayerId={session.player.id}
         players={players}
         muted={muted}
         quality={quality}
@@ -107,11 +120,7 @@ export default function App() {
             </p>
             <button
               type="button"
-              onClick={() =>
-                setRoomState((prev) =>
-                  prev ? applySelectPlace(prev, 'select') : prev
-                )
-              }
+              onClick={() => clientRef.current?.setStage('select')}
               className="min-h-11 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-semibold cursor-pointer"
             >
               Cities
