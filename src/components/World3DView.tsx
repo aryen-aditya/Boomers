@@ -10,6 +10,8 @@ import { getRouteX } from '../data/destinations';
 import { buildTerrainAndPath, getTerrainHeight, WALK_BOUND_X, WALK_BOUND_Z } from '../world/terrain';
 import { buildSkyAndAtmosphere } from '../world/skyShader';
 import { createRenderPipeline } from '../world/renderPipeline';
+import { buildWaterSystem } from '../world/water';
+import { buildVegetationAndProps } from '../world/vegetationAndProps';
 
 interface World3DViewProps {
   destination: Destination;
@@ -121,6 +123,13 @@ export default function World3DView({
     const sky = buildSkyAndAtmosphere(scene, look);
     const terrain = buildTerrainAndPath(look, hasWater, maxAniso);
     scene.add(terrain.group);
+    const water = buildWaterSystem(scene, destination.biome, look, sky.sunDir);
+    const veg = buildVegetationAndProps(
+      scene,
+      destination.biome,
+      look,
+      destination.accent
+    );
 
     // Lighting derived from time of day & sun direction
     const hemi = new THREE.HemisphereLight(look.skyTop, look.groundColor, 0.9);
@@ -335,6 +344,8 @@ export default function World3DView({
       camera.lookAt(pos.x, pos.y + 1.4, pos.z);
 
       sky.updateSky(dt, timeSec);
+      water.updateWater(dt, timeSec);
+      veg.updateProps(timeSec, pos.x, pos.z);
       pipeline.render();
     };
     animId = requestAnimationFrame(tick);
@@ -351,7 +362,12 @@ export default function World3DView({
       dom.removeEventListener('webglcontextrestored', onContextRestored);
       guiDispose?.();
       pipeline.dispose();
-      for (const d of [...sky.disposables, ...terrain.disposables]) {
+      for (const d of [
+        ...sky.disposables,
+        ...terrain.disposables,
+        ...water.disposables,
+        ...veg.disposables,
+      ]) {
         d.dispose();
       }
       renderer.dispose();
