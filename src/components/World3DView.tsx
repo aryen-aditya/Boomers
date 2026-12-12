@@ -23,7 +23,12 @@ import { playSparkChime, playUnlockFanfare } from '../utils/sound';
 import ChallengeModal from './ChallengeModal';
 import TouchJoystick from './TouchJoystick';
 import MinimapHud from './MinimapHud';
-import { buildTerrainAndPath, getTerrainHeight, WALK_BOUND_X, WALK_BOUND_Z } from '../world/terrain';
+import { buildTerrainAndPath, getTerrainHeight } from '../world/terrain';
+import {
+  getWalkableHeight,
+  resolveObstacleCollisions,
+  type WorldPhysicsConfig,
+} from '../world/physics';
 import { buildSkyAndAtmosphere } from '../world/skyShader';
 import { createRenderPipeline } from '../world/renderPipeline';
 import { buildWaterSystem } from '../world/water';
@@ -88,12 +93,7 @@ export default function World3DView({
   const prevSparkRef = useRef(groupSpark);
   const prevCompletedCountRef = useRef(completedLandmarks.length);
   const [minimapPos, setMinimapPos] = useState({ x: getRouteX(56), z: 56 });
-  const [offscreenArrow, setOffscreenArrow] = useState<{
-    x: number;
-    y: number;
-    angle: number;
-    num: number;
-  } | null>(null);
+  const [offscreenNum, setOffscreenNum] = useState<number | null>(null);
   const nearbyRef = useRef<LandmarkItem | null>(null);
   const completedRef = useRef<string[]>(completedLandmarks);
   const activeChallengeRef = useRef<ChallengeState | null>(activeChallenge);
@@ -101,6 +101,10 @@ export default function World3DView({
   const keysRef = useRef<Set<string>>(new Set());
   const joystickRef = useRef({ x: 0, y: 0 });
   const labelsContainerRef = useRef<HTMLDivElement | null>(null);
+  const arrowContainerRef = useRef<HTMLDivElement | null>(null);
+  const arrowIconRef = useRef<HTMLDivElement | null>(null);
+  const jumpBufferRef = useRef(0);
+  const coyoteRef = useRef(0);
   const isTouchDevice =
     typeof window !== 'undefined' &&
     ('ontouchstart' in window || navigator.maxTouchPoints > 0);
@@ -178,15 +182,12 @@ export default function World3DView({
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeChallengeRef.current) return;
       const k = e.key.toLowerCase();
-      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
-        e.preventDefault();
+      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift'].includes(k)) {
+        if (k !== 'shift') e.preventDefault();
         keysRef.current.add(k);
       } else if (k === ' ') {
         e.preventDefault();
-        if (posRef.current.grounded) {
-          posRef.current.vy = 6.8;
-          posRef.current.grounded = false;
-        }
+        jumpBufferRef.current = 0.12;
       } else if (k === 'e' || k === 'enter') {
         if (nearbyRef.current) {
           e.preventDefault();
@@ -274,6 +275,15 @@ export default function World3DView({
     particlesApiRef.current = particlesApi;
     introTimerRef.current = quality.reducedMotion ? 0 : 2.5;
     setIntroActive(!quality.reducedMotion);
+
+    const physicsConfig: WorldPhysicsConfig = {
+      hasWater,
+      circles: [
+        ...veg.colliders.circles,
+        ...landmarksApi.entities.map((e) => ({ x: e.x, z: e.z, radius: 2.35 })),
+      ],
+      boxes: veg.colliders.boxes,
+    };
 
     const localPlayer = playersRef.current.find((p) => p.id === localPlayerId);
     const localAvatar = createToonPlayerAvatar(
@@ -412,6 +422,9 @@ export default function World3DView({
     let lastTime = performance.now();
     let frameAvg = 16.6;
     let lastNearId: string | null = null;
+    let lastOffscreenNum: number | null = null;
+    let lastMinimapX = startX;
+    let lastMinimapZ = 56;
     const projVec = new THREE.Vector3();
 
     const tick = (now: number) => {
@@ -438,9 +451,10 @@ export default function World3DView({
         handleResize();
       }
 
-      // Movement (ignored while modal is open)
+      // Movement with acceleration, sprint, coyote-time jump & obstacle physics
       let ix = 0;
       let iz = 0;
+      let isSprinting = false;
       if (!activeChallengeRef.current) {
         ix = joystickRef.current.x;
         iz = joystickRef.current.y;
@@ -449,6 +463,7 @@ export default function World3DView({
         if (keys.has('s') || keys.has('arrowdown')) iz += 1;
         if (keys.has('a') || keys.has('arrowleft')) ix -= 1;
         if (keys.has('d') || keys.has('arrowright')) ix += 1;
+        isSprinting = keys.has('shift');
       }
       const mag = Math.hypot(ix, iz);
       if (mag > 1) {
@@ -460,12 +475,40 @@ export default function World3DView({
       const cosY = Math.cos(yaw);
       const sinY = Math.sin(yaw);
       const pos = posRef.current;
-      pos.vx = (ix * cosY + iz * sinY) * 11.5;
-      pos.vz = (-ix * sinY + iz * cosY) * 11.5;
-      pos.x = Math.max(-WALK_BOUND_X, Math.min(WALK_BOUND_X, pos.x + pos.vx * dt));
-      pos.z = Math.max(-WALK_BOUND_Z, Math.min(WALK_BOUND_Z, pos.z + pos.vz * dt));
+      const preCheck = resolveObstacleCollisions(pos.x, pos.z, 0.45, physicsConfig);
+      const maxSpeed = (isSprinting ? 15.8 : 11.2) * (preCheck.inShallowWater ? 0.65 : 1);
+      const targetVx = (ix * cosY + iz * sinY) * maxSpeed;
+      const targetVz = (-ix * sinY + iz * cosY) * maxSpeed;
 
-      const groundY = getTerrainHeight(pos.x, pos.z, hasWater);
+      const accel = Math.min(1, dt * 14);
+      pos.vx += (targetVx - pos.vx) * accel;
+      pos.vz += (targetVz - pos.vz) * accel;
+
+      const resolved = resolveObstacleCollisions(
+        pos.x + pos.vx * dt,
+        pos.z + pos.vz * dt,
+        0.45,
+        physicsConfig
+      );
+      pos.x = resolved.x;
+      pos.z = resolved.z;
+
+      const groundY = getWalkableHeight(pos.x, pos.z, hasWater);
+      if (pos.grounded) {
+        coyoteRef.current = 0.1;
+      } else {
+        coyoteRef.current = Math.max(0, coyoteRef.current - dt);
+      }
+      if (jumpBufferRef.current > 0) {
+        jumpBufferRef.current = Math.max(0, jumpBufferRef.current - dt);
+        if (coyoteRef.current > 0) {
+          pos.vy = 6.8;
+          pos.grounded = false;
+          coyoteRef.current = 0;
+          jumpBufferRef.current = 0;
+        }
+      }
+
       if (!pos.grounded) {
         pos.vy -= 18 * dt;
         pos.y += pos.vy * dt;
@@ -480,11 +523,22 @@ export default function World3DView({
       }
 
       const speed = Math.hypot(pos.vx, pos.vz);
-      if (speed > 2 && Math.random() < 0.14) {
+      if (speed > 2 && Math.random() < (resolved.inShallowWater ? 0.35 : 0.14)) {
         particlesApi.spawnPuff(pos.x, pos.y, pos.z);
       }
       if (speed > 0.35) {
         pos.facing = Math.atan2(pos.vx, pos.vz);
+      }
+
+      // Keep local player name/color synced if hydrated after mount
+      const lpNow = playersRef.current.find((p) => p.id === localPlayerId);
+      if (lpNow) {
+        const expectedLabel = `${lpNow.name} (You)`;
+        if (localLabelEl.textContent !== expectedLabel) {
+          localLabelEl.textContent = expectedLabel;
+        }
+        localAvatar.outfitMat.color.set(lpNow.color);
+        localAvatar.ringMat.color.set(lpNow.color);
       }
 
       localAvatar.root.position.set(pos.x, pos.y, pos.z);
@@ -508,7 +562,7 @@ export default function World3DView({
           entry = { handle, labelEl };
           remoteAvatars.set(rp.id, entry);
         }
-        const ry = getTerrainHeight(rp.x, rp.y, hasWater);
+        const ry = getWalkableHeight(rp.x, rp.y, hasWater);
         entry.handle.root.position.x += (rp.x - entry.handle.root.position.x) * 0.25;
         entry.handle.root.position.y += (ry - entry.handle.root.position.y) * 0.25;
         entry.handle.root.position.z += (rp.y - entry.handle.root.position.z) * 0.25;
@@ -530,7 +584,11 @@ export default function World3DView({
       if (now - lastSyncRef.current > 95) {
         lastSyncRef.current = now;
         onPositionUpdate(pos.x, pos.z, pos.vx, pos.vz, pos.facing);
-        setMinimapPos({ x: pos.x, z: pos.z });
+        if (Math.hypot(pos.x - lastMinimapX, pos.z - lastMinimapZ) > 0.35) {
+          lastMinimapX = pos.x;
+          lastMinimapZ = pos.z;
+          setMinimapPos({ x: pos.x, z: pos.z });
+        }
       }
 
       // Follow sun shadows with player
@@ -628,24 +686,31 @@ export default function World3DView({
         projVec.set(nearestUnsparked.x, nearestUnsparked.y, nearestUnsparked.z);
         projVec.project(camera);
         const behind = projVec.z > 1;
-        let nx = behind ? -projVec.x : projVec.x;
-        let ny = behind ? -projVec.y : projVec.y;
+        const nx = behind ? -projVec.x : projVec.x;
+        const ny = behind ? -projVec.y : projVec.y;
         const onScreen = !behind && Math.abs(nx) <= 0.92 && Math.abs(ny) <= 0.92;
         if (onScreen) {
-          setOffscreenArrow(null);
+          if (lastOffscreenNum !== null) {
+            lastOffscreenNum = null;
+            setOffscreenNum(null);
+          }
         } else {
-          const ang = Math.atan2(-ny, nx);
-          const clampedX = Math.max(-0.86, Math.min(0.86, nx));
-          const clampedY = Math.max(-0.82, Math.min(0.82, ny));
-          setOffscreenArrow({
-            x: (clampedX * 0.5 + 0.5) * 100,
-            y: (-clampedY * 0.5 + 0.5) * 100,
-            angle: (ang * 180) / Math.PI + 90,
-            num: nearestUnsparked.num,
-          });
+          if (lastOffscreenNum !== nearestUnsparked.num) {
+            lastOffscreenNum = nearestUnsparked.num;
+            setOffscreenNum(nearestUnsparked.num);
+          }
+          if (arrowContainerRef.current && arrowIconRef.current) {
+            const ang = Math.atan2(-ny, nx);
+            const clampedX = Math.max(-0.86, Math.min(0.86, nx));
+            const clampedY = Math.max(-0.82, Math.min(0.82, ny));
+            arrowContainerRef.current.style.left = `${(clampedX * 0.5 + 0.5) * 100}%`;
+            arrowContainerRef.current.style.top = `${(-clampedY * 0.5 + 0.5) * 100}%`;
+            arrowIconRef.current.style.transform = `rotate(${(ang * 180) / Math.PI + 90}deg)`;
+          }
         }
-      } else {
-        setOffscreenArrow(null);
+      } else if (lastOffscreenNum !== null) {
+        lastOffscreenNum = null;
+        setOffscreenNum(null);
       }
 
       sky.updateSky(dt, timeSec);
@@ -781,19 +846,19 @@ export default function World3DView({
         />
 
         {/* Off-screen Nearest Unsparked Beacon Arrow */}
-        {offscreenArrow && (
+        {offscreenNum !== null && (
           <div
+            ref={arrowContainerRef}
             className="absolute z-20 pointer-events-none -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-0.5"
-            style={{ left: `${offscreenArrow.x}%`, top: `${offscreenArrow.y}%` }}
           >
             <div
+              ref={arrowIconRef}
               className="w-7 h-7 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow-lg"
-              style={{ transform: `rotate(${offscreenArrow.angle}deg)` }}
             >
               <Navigation className="w-4 h-4" />
             </div>
             <span className="px-1.5 py-0.5 rounded bg-slate-950/90 text-[10px] font-mono-badge font-bold text-amber-300">
-              #{offscreenArrow.num}
+              #{offscreenNum}
             </span>
           </div>
         )}

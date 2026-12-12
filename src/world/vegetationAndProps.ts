@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { BiomeId, BiomeLook } from '../types/game';
 import { getRouteX } from '../data/destinations';
 import { getTerrainHeight } from './terrain';
+import type { AabbCollider, CircleCollider } from './physics';
 
 export function buildVegetationAndProps(
   scene: THREE.Scene,
@@ -9,10 +10,13 @@ export function buildVegetationAndProps(
   look: BiomeLook,
   accentHex: string
 ): {
+  colliders: { circles: CircleCollider[]; boxes: AabbCollider[] };
   updateProps: (timeSec: number, playerX: number, playerZ: number) => void;
   disposables: Array<{ dispose: () => void }>;
 } {
   const disposables: Array<{ dispose: () => void }> = [];
+  const circles: CircleCollider[] = [];
+  const boxes: AabbCollider[] = [];
   const hasWater = Boolean(look.waterColor);
   const dummy = new THREE.Object3D();
 
@@ -58,6 +62,7 @@ export function buildVegetationAndProps(
   canopyInst.castShadow = true;
 
   treeCoords.forEach((t, i) => {
+    circles.push({ x: t.x, z: t.z, radius: 0.45 * t.scale });
     dummy.position.set(t.x, t.y + t.scale, t.z);
     dummy.scale.setScalar(t.scale);
     dummy.rotation.set(0, t.phase, 0);
@@ -109,8 +114,10 @@ export function buildVegetationAndProps(
   for (let i = 0; i < rockCount; i++) {
     const z = -64 + i * 3.6;
     const x = getRouteX(z) + (i % 2 === 0 ? 5.2 : -5.2);
+    const sc = 0.7 + (i % 3) * 0.35;
+    circles.push({ x, z, radius: 0.52 * sc });
     dummy.position.set(x, getTerrainHeight(x, z, hasWater) + 0.2, z);
-    dummy.scale.setScalar(0.7 + (i % 3) * 0.35);
+    dummy.scale.setScalar(sc);
     dummy.rotation.set(i, i * 0.5, 0);
     dummy.updateMatrix();
     rockInst.setMatrixAt(i, dummy.matrix);
@@ -187,6 +194,7 @@ export function buildVegetationAndProps(
       const d = new THREE.Mesh(new THREE.SphereGeometry(2.1, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.5), accentMat);
       d.position.set(rx, ry + 3.2, rz);
       propGroup.add(b, d);
+      boxes.push({ minX: rx - 2.25, maxX: rx + 2.25, minZ: rz - 2.25, maxZ: rz + 2.25 });
     }
   } else if (biome === 'savanna-dusk' || biome === 'granite-sunset') {
     const jx = getRouteX(28) + 6;
@@ -194,6 +202,7 @@ export function buildVegetationAndProps(
     const jeep = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.3, 4.0), accentMat);
     jeep.position.set(jx, jy + 0.75, 28);
     propGroup.add(jeep);
+    boxes.push({ minX: jx - 1.1, maxX: jx + 1.1, minZ: 28 - 2.0, maxZ: 28 + 2.0 });
   } else if (biome === 'canyon-park') {
     const fx = getRouteX(-12) + 7;
     const fy = getTerrainHeight(fx, -12, hasWater);
@@ -232,5 +241,5 @@ export function buildVegetationAndProps(
     }
   }
 
-  return { updateProps, disposables };
+  return { colliders: { circles, boxes }, updateProps, disposables };
 }
