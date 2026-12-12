@@ -1,0 +1,470 @@
+import { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { ArrowLeft, ExternalLink, MapPin, Sparkles, Compass } from 'lucide-react';
+import type {
+  Destination,
+  PlayerState,
+  QualitySettings,
+} from '../types/game';
+import { getRouteX } from '../data/destinations';
+import { buildTerrainAndPath, getTerrainHeight, WALK_BOUND_X, WALK_BOUND_Z } from '../world/terrain';
+import { buildSkyAndAtmosphere } from '../world/skyShader';
+import { createRenderPipeline } from '../world/renderPipeline';
+
+interface World3DViewProps {
+  destination: Destination;
+  localPlayerId: string;
+  players: PlayerState[];
+  groupSpark: number;
+  quality: QualitySettings;
+  onPositionUpdate: (
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    facing: number
+  ) => void;
+  onBackToCities: () => void;
+}
+
+export default function World3DView({
+  destination,
+  groupSpark,
+  quality,
+  onPositionUpdate,
+  onBackToCities,
+}: World3DViewProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const keysRef = useRef<Set<string>>(new Set());
+  const posRef = useRef({
+    x: getRouteX(56),
+    y: 0,
+    z: 56,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    facing: Math.PI,
+    grounded: true,
+  });
+  const orbitRef = useRef({ yaw: 0, pitch: 0.38, distance: 12.5 });
+  const lastSyncRef = useRef(0);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+        e.preventDefault();
+        keysRef.current.add(k);
+      } else if (k === ' ') {
+        e.preventDefault();
+        if (posRef.current.grounded) {
+          posRef.current.vy = 6.8;
+          posRef.current.grounded = false;
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
+    const onBlur = () => keysRef.current.clear();
+
+    window.addEventListener('keydown', onKeyDown, { passive: false });
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return undefined;
+
+    setLoading(true);
+    setWebglError(null);
+
+    const w = Math.max(1, container.clientWidth);
+    const h = Math.max(1, container.clientHeight);
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: false,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setWebglError('WebGL is unavailable in this browser.');
+      setLoading(false);
+      return undefined;
+    }
+
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+    let renderScale = quality.tier === 'low' ? 0.75 : 1.0;
+    renderer.setPixelRatio(baseDpr * renderScale);
+    renderer.setSize(w, h, false);
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.display = 'block';
+    renderer.shadowMap.enabled = quality.shadows;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(54, w / h, 0.1, 320);
+
+    const { look } = destination;
+    const hasWater = Boolean(look.waterColor);
+    const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+    const sky = buildSkyAndAtmosphere(scene, look);
+    const terrain = buildTerrainAndPath(look, hasWater, maxAniso);
+    scene.add(terrain.group);
+
+    // Lighting derived from time of day & sun direction
+    const hemi = new THREE.HemisphereLight(look.skyTop, look.groundColor, 0.9);
+    scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight(look.sunColor, 1.85);
+    sun.castShadow = quality.shadows;
+    sun.shadow.mapSize.set(
+      quality.tier === 'high' ? 2048 : 1024,
+      quality.tier === 'high' ? 2048 : 1024
+    );
+    sun.shadow.camera.near = 2;
+    sun.shadow.camera.far = 120;
+    sun.shadow.camera.left = -28;
+    sun.shadow.camera.right = 28;
+    sun.shadow.camera.top = 28;
+    sun.shadow.camera.bottom = -28;
+    sun.shadow.bias = -0.0005;
+    scene.add(sun);
+    scene.add(sun.target);
+
+    const pipeline = createRenderPipeline(renderer, scene, camera, look, quality);
+
+    // Spawn player on arrival plaza
+    const startX = getRouteX(56);
+    const startY = getTerrainHeight(startX, 56, hasWater);
+    posRef.current = {
+      x: startX,
+      y: startY,
+      z: 56,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      facing: Math.PI,
+      grounded: true,
+    };
+
+    // Warm shaders
+    try {
+      renderer.compile(scene, camera);
+    } catch {
+      // Ignore compile warnings
+    }
+    setLoading(false);
+
+    // Dev-only lil-gui to tweak BIOME_LOOK
+    let guiDispose: (() => void) | null = null;
+    if (import.meta.env.DEV) {
+      import('lil-gui')
+        .then(({ default: GUI }) => {
+          const gui = new GUI({ title: `Look: ${destination.place}` });
+          gui.close();
+          const tweak = { ...look };
+          gui.add(tweak, 'exposure', 0.6, 1.6, 0.02).onChange(() => pipeline.updateLook(tweak));
+          gui.add(tweak, 'bloomIntensity', 0, 1.0, 0.02).onChange(() => pipeline.updateLook(tweak));
+          gui.add(tweak, 'contrast', 0.8, 1.3, 0.01).onChange(() => pipeline.updateLook(tweak));
+          gui.add(tweak, 'saturation', 0.6, 1.5, 0.01).onChange(() => pipeline.updateLook(tweak));
+          guiDispose = () => gui.destroy();
+        })
+        .catch(() => {});
+    }
+
+    // Orbit drag & zoom
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+    const dom = renderer.domElement;
+
+    const onDown = (e: PointerEvent) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    };
+    const onMove = (e: PointerEvent) => {
+      if (!dragging) return;
+      orbitRef.current.yaw -= (e.clientX - lastX) * 0.007;
+      orbitRef.current.pitch = Math.max(
+        0.16,
+        Math.min(1.1, orbitRef.current.pitch + (e.clientY - lastY) * 0.005)
+      );
+      lastX = e.clientX;
+      lastY = e.clientY;
+    };
+    const onUp = () => {
+      dragging = false;
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      orbitRef.current.distance = Math.max(
+        7,
+        Math.min(26, orbitRef.current.distance + e.deltaY * 0.01)
+      );
+    };
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglError('WebGL context lost. Attempting recovery...');
+    };
+    const onContextRestored = () => {
+      setWebglError(null);
+    };
+
+    dom.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    dom.addEventListener('wheel', onWheel, { passive: false });
+    dom.addEventListener('webglcontextlost', onContextLost);
+    dom.addEventListener('webglcontextrestored', onContextRestored);
+
+    const handleResize = () => {
+      if (!container) return;
+      const nw = Math.max(1, container.clientWidth);
+      const nh = Math.max(1, container.clientHeight);
+      camera.aspect = nw / nh;
+      camera.updateProjectionMatrix();
+      pipeline.setSize(nw, nh);
+    };
+    const ro = new ResizeObserver(handleResize);
+    ro.observe(container);
+    window.addEventListener('resize', handleResize);
+
+    let animId = 0;
+    let lastTime = performance.now();
+    let frameAvg = 16.6;
+
+    const tick = (now: number) => {
+      animId = requestAnimationFrame(tick);
+      if (document.hidden) {
+        lastTime = now;
+        return;
+      }
+
+      const dtMs = now - lastTime;
+      const dt = Math.min(0.05, dtMs / 1000);
+      lastTime = now;
+      const timeSec = now / 1000;
+
+      // Dynamic resolution scaler (0.6 - 1.0)
+      frameAvg = frameAvg * 0.92 + dtMs * 0.08;
+      if (frameAvg > 28 && renderScale > 0.6) {
+        renderScale = Math.max(0.6, renderScale - 0.05);
+        renderer.setPixelRatio(baseDpr * renderScale);
+        handleResize();
+      } else if (frameAvg < 18 && renderScale < 1.0 && quality.tier !== 'low') {
+        renderScale = Math.min(1.0, renderScale + 0.02);
+        renderer.setPixelRatio(baseDpr * renderScale);
+        handleResize();
+      }
+
+      // Movement
+      let ix = 0;
+      let iz = 0;
+      const keys = keysRef.current;
+      if (keys.has('w') || keys.has('arrowup')) iz -= 1;
+      if (keys.has('s') || keys.has('arrowdown')) iz += 1;
+      if (keys.has('a') || keys.has('arrowleft')) ix -= 1;
+      if (keys.has('d') || keys.has('arrowright')) ix += 1;
+      const mag = Math.hypot(ix, iz);
+      if (mag > 1) {
+        ix /= mag;
+        iz /= mag;
+      }
+
+      const yaw = orbitRef.current.yaw;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const pos = posRef.current;
+      pos.vx = (ix * cosY + iz * sinY) * 11.5;
+      pos.vz = (-ix * sinY + iz * cosY) * 11.5;
+      pos.x = Math.max(-WALK_BOUND_X, Math.min(WALK_BOUND_X, pos.x + pos.vx * dt));
+      pos.z = Math.max(-WALK_BOUND_Z, Math.min(WALK_BOUND_Z, pos.z + pos.vz * dt));
+
+      const groundY = getTerrainHeight(pos.x, pos.z, hasWater);
+      if (!pos.grounded) {
+        pos.vy -= 18 * dt;
+        pos.y += pos.vy * dt;
+        if (pos.y <= groundY) {
+          pos.y = groundY;
+          pos.vy = 0;
+          pos.grounded = true;
+        }
+      } else {
+        pos.y += (groundY - pos.y) * Math.min(1, dt * 18);
+      }
+
+      if (Math.hypot(pos.vx, pos.vz) > 0.35) {
+        pos.facing = Math.atan2(pos.vx, pos.vz);
+      }
+
+      if (now - lastSyncRef.current > 95) {
+        lastSyncRef.current = now;
+        onPositionUpdate(pos.x, pos.z, pos.vx, pos.vz, pos.facing);
+      }
+
+      // Follow sun shadows with player
+      sun.position.set(
+        pos.x + sky.sunDir.x * 45,
+        pos.y + Math.max(15, sky.sunDir.y * 45),
+        pos.z + sky.sunDir.z * 45
+      );
+      sun.target.position.set(pos.x, pos.y, pos.z);
+      sun.target.updateMatrixWorld();
+
+      // Update camera
+      const { pitch, distance } = orbitRef.current;
+      const camX = pos.x + Math.sin(yaw) * Math.cos(pitch) * distance;
+      const camZ = pos.z + Math.cos(yaw) * Math.cos(pitch) * distance;
+      const camY = Math.max(
+        getTerrainHeight(camX, camZ, hasWater) + 1.2,
+        pos.y + 1.65 + Math.sin(pitch) * distance
+      );
+      camera.position.set(camX, camY, camZ);
+      camera.lookAt(pos.x, pos.y + 1.4, pos.z);
+
+      sky.updateSky(dt, timeSec);
+      pipeline.render();
+    };
+    animId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(animId);
+      ro.disconnect();
+      window.removeEventListener('resize', handleResize);
+      dom.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      dom.removeEventListener('wheel', onWheel);
+      dom.removeEventListener('webglcontextlost', onContextLost);
+      dom.removeEventListener('webglcontextrestored', onContextRestored);
+      guiDispose?.();
+      pipeline.dispose();
+      for (const d of [...sky.disposables, ...terrain.disposables]) {
+        d.dispose();
+      }
+      renderer.dispose();
+      if (dom.parentNode === container) {
+        container.removeChild(dom);
+      }
+    };
+  }, [destination, quality, onPositionUpdate]);
+
+  const isUnlocked = groupSpark >= 70;
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-slate-950 select-none overflow-hidden">
+      <div className="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onBackToCities}
+            className="min-h-11 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-medium text-slate-100 inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Cities
+          </button>
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-sm sm:text-base font-bold text-slate-100 truncate">
+              <MapPin className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="truncate">{destination.place}</span>
+            </div>
+            <div className="text-[11px] sm:text-xs text-slate-400 truncate">
+              {destination.weatherLabel} - {destination.timeOfDay}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="w-44 sm:w-56 space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-semibold">
+              <span className="inline-flex items-center gap-1 text-amber-400">
+                <Sparkles className="w-3 h-3" />
+                Group Spark
+              </span>
+              <span
+                className={`font-mono-badge ${
+                  isUnlocked ? 'text-emerald-400' : 'text-slate-300'
+                }`}
+              >
+                {isUnlocked
+                  ? `${groupSpark}% - Unlocked!`
+                  : `${groupSpark}% (70% goal)`}
+              </span>
+            </div>
+            <div className="relative h-2.5 rounded-full bg-slate-800 overflow-hidden border border-slate-700">
+              <div
+                className={`h-full transition-all duration-500 ${
+                  isUnlocked
+                    ? 'bg-gradient-to-r from-amber-400 via-emerald-400 to-teal-300'
+                    : 'bg-gradient-to-r from-amber-500 to-amber-300'
+                }`}
+                style={{ width: `${Math.min(100, groupSpark)}%` }}
+              />
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-white/80"
+                style={{ left: '70%' }}
+              />
+            </div>
+          </div>
+
+          {isUnlocked && (
+            <a
+              href={destination.bookingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-11 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-400 to-emerald-400 hover:from-amber-300 hover:to-emerald-300 text-slate-950 font-bold text-xs sm:text-sm inline-flex items-center gap-1.5 shadow-lg shadow-emerald-500/25 transition"
+            >
+              Book this adventure
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          )}
+        </div>
+      </div>
+
+      <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-slate-950">
+        <div
+          ref={mountRef}
+          className="absolute inset-0 w-full h-full touch-game-surface cursor-grab active:cursor-grabbing"
+        />
+
+        {loading && (
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/90 backdrop-blur-sm gap-3">
+            <Compass className="w-8 h-8 text-amber-400 animate-spin" />
+            <div className="text-sm font-semibold text-slate-200">
+              Loading {destination.place}...
+            </div>
+          </div>
+        )}
+
+        {webglError && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center p-6 bg-slate-950/95 text-center">
+            <div className="max-w-sm rounded-2xl bg-slate-900 border border-rose-500/40 p-5 space-y-2">
+              <div className="text-base font-bold text-rose-300">
+                3D Renderer Notice
+              </div>
+              <p className="text-sm text-slate-300">{webglError}</p>
+            </div>
+          </div>
+        )}
+
+        <div className="hidden md:flex items-center gap-1.5 absolute top-3 left-3 z-10 px-3 py-1.5 rounded-full bg-slate-950/70 border border-slate-800 text-xs text-slate-300 backdrop-blur-sm pointer-events-none">
+          <Compass className="w-3.5 h-3.5 text-amber-400" />
+          <span>WASD / Arrows to move - Drag to orbit - Scroll to zoom</span>
+        </div>
+      </div>
+    </div>
+  );
+}

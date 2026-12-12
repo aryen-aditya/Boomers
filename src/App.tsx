@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import LobbyScreen from './components/LobbyScreen';
 import RoomHeader from './components/RoomHeader';
 import DestinationPicker from './components/DestinationPicker';
@@ -11,6 +11,8 @@ import {
 import { PLAYER_COLORS, createPlayerId } from './realtime/roomLogic';
 import { RoomClient } from './realtime/roomClient';
 import type { QualitySettings, RoomState } from './types/game';
+
+const World3DView = lazy(() => import('./components/World3DView'));
 
 interface SessionInfo {
   roomCode: string;
@@ -89,14 +91,27 @@ export default function App() {
     [muted]
   );
 
+  const handlePositionUpdate = useCallback(
+    (x: number, y: number, vx: number, vy: number, facing: number) => {
+      clientRef.current?.updatePosition(x, y, vx, vy, facing);
+    },
+    []
+  );
+
   if (!session || !roomState) {
     return <LobbyScreen onEnterRoom={handleEnterRoom} />;
   }
 
   const players = Object.values(roomState.players);
+  const isWorld = roomState.stage === 'world';
+  const activeDest = getDestinationByPlace(roomState.selectedPlace);
 
   return (
-    <div className="min-h-dvh bg-slate-950 text-slate-100 flex flex-col">
+    <div
+      className={`${
+        isWorld ? 'h-dvh overflow-hidden' : 'min-h-dvh'
+      } bg-slate-950 text-slate-100 flex flex-col`}
+    >
       <RoomHeader
         roomCode={roomState.code}
         hostId={roomState.hostId}
@@ -109,23 +124,25 @@ export default function App() {
         onLeave={handleLeave}
       />
 
-      <main className="flex-1 flex flex-col">
-        {roomState.stage === 'world' ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3">
-            <div className="text-xl font-bold text-amber-400">
-              3D World Shell Ready ({roomState.selectedPlace})
-            </div>
-            <p className="text-sm text-slate-400">
-              Phase 2 will mount the full Three.js + postprocessing 3D explorer here.
-            </p>
-            <button
-              type="button"
-              onClick={() => clientRef.current?.setStage('select')}
-              className="min-h-11 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-semibold cursor-pointer"
-            >
-              Cities
-            </button>
-          </div>
+      <main className="flex-1 min-h-0 flex flex-col">
+        {isWorld ? (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-sm text-slate-300">
+                Loading 3D Explorer...
+              </div>
+            }
+          >
+            <World3DView
+              destination={activeDest}
+              localPlayerId={session.player.id}
+              players={players}
+              groupSpark={roomState.groupSpark}
+              quality={quality}
+              onPositionUpdate={handlePositionUpdate}
+              onBackToCities={() => clientRef.current?.setStage('select')}
+            />
+          </Suspense>
         ) : (
           <DestinationPicker
             selectedPlace={roomState.selectedPlace}
