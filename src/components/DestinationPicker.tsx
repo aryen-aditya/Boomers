@@ -52,11 +52,11 @@ export default function DestinationPicker({
             Pick a City &amp; Activity
           </h1>
           <p className="text-sm text-slate-400">
-            Real destinations &amp; experiences curated by{' '}
+            Curated destinations &amp; experiences on{' '}
             <span className="text-amber-400 font-semibold">
-              Midnight Debuggers
+              Boomers
             </span>
-            . Tap any activity to open it on Bucketlistt.
+            . Tap any activity to open it on Google Maps.
           </p>
         </div>
 
@@ -216,7 +216,7 @@ export default function DestinationPicker({
                     ACTIVITIES ({activeDestination.activities.length})
                   </span>
                   <span className="text-slate-400 normal-case font-normal">
-                    Opens Bucketlistt
+                    Opens Maps
                   </span>
                 </div>
 

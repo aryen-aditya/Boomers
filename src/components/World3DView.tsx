@@ -147,12 +147,12 @@ export default function World3DView({
     ctx.fillStyle = '#fbbf24';
     ctx.font = '700 18px Outfit, sans-serif';
     ctx.fillText(
-      `Midnight Debuggers — Bucketlistt Co-op Explorer • ${destination.place}`,
+      `Boomers — Co-op Explorer • ${destination.place}`,
       18,
       out.height - 16
     );
     const a = document.createElement('a');
-    a.download = `midnight-debuggers-${destination.id}.png`;
+    a.download = `boomers-${destination.id}.png`;
     a.href = out.toDataURL('image/png');
     a.click();
   }
@@ -937,7 +937,7 @@ export default function World3DView({
         {/* 3s 70% Celebration Toast */}
         {celebrating && (
           <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full bg-emerald-400 text-slate-950 font-bold text-xs sm:text-sm shadow-xl">
-            70% Group Spark Unlocked! Ready to book on Bucketlistt.
+            70% Group Spark Unlocked! Ready to explore on Maps.
           </div>
         )}
 
@@ -976,7 +976,7 @@ export default function World3DView({
                 rel="noopener noreferrer"
                 className="w-full min-h-10 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium text-xs inline-flex items-center justify-center gap-1.5 transition"
               >
-                View on Bucketlistt
+                View on Maps
                 <ExternalLink className="w-3 h-3" />
               </a>
             </div>

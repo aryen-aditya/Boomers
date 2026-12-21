@@ -7,15 +7,6 @@ import type {
   RegionName,
 } from '../types/game';
 
-export const REF_PARAM = 'ref=midnight-debuggers';
-
-export function withReferral(rawUrl?: string): string {
-  const base = rawUrl || 'https://www.bucketlistt.com';
-  if (base.includes(REF_PARAM)) return base;
-  const sep = base.includes('?') ? '&' : '?';
-  return `${base}${sep}${REF_PARAM}`;
-}
-
 function slugify(text: string): string {
   return text
     .toLowerCase()
@@ -24,10 +15,14 @@ function slugify(text: string): string {
     .replace(/^-|-$/g, '');
 }
 
+export function buildMapsUrl(place: string, activityName?: string): string {
+  const query = activityName ? `${activityName} ${place}` : place;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query.trim())}`;
+}
+
 export function buildBookingUrl(citySlug: string, activityName?: string): string {
-  if (!citySlug) return withReferral('https://www.bucketlistt.com');
-  if (!activityName) return withReferral(`https://www.bucketlistt.com/${citySlug}`);
-  return withReferral(`https://www.bucketlistt.com/${citySlug}/${slugify(activityName)}`);
+  const place = citySlug.replace(/-/g, ' ');
+  return buildMapsUrl(place || 'India', activityName);
 }
 
 export const REGIONS: RegionName[] = [
@@ -661,7 +656,7 @@ export const DESTINATIONS: Destination[] = RAW_PLACES.map((raw, idx) => {
   const activities = raw.activities.map((name, actIdx) => ({
     id: `${idx}-${actIdx}`,
     name,
-    bookingUrl: buildBookingUrl(raw.citySlug, name),
+    bookingUrl: buildMapsUrl(raw.place, name),
   }));
 
   const count = Math.min(6, activities.length);
@@ -689,7 +684,7 @@ export const DESTINATIONS: Destination[] = RAW_PLACES.map((raw, idx) => {
     tagline: raw.tagline,
     accent: raw.accent,
     landmarkStyle: raw.landmarkStyle,
-    bookingUrl: buildBookingUrl(raw.citySlug),
+    bookingUrl: buildMapsUrl(raw.place),
     activities,
     landmarks,
     look: {

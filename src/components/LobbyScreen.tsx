@@ -147,7 +147,7 @@ export default function LobbyScreen({
         <div className="text-center space-y-2">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-400/10 border border-amber-400/30 text-amber-300 text-xs font-semibold tracking-widest uppercase">
             <Compass className="w-3.5 h-3.5" />
-            MIDNIGHT DEBUGGERS
+            BOOMERS
           </div>
           <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-100">
             Private Room Lobby
