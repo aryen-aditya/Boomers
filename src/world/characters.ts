@@ -3,6 +3,8 @@ import { getRouteX } from '../data/destinations';
 import { WALK_BOUND_X, WALK_BOUND_Z } from './terrain';
 import { getWalkableHeight } from './physics';
 
+import type { ItemKind } from '../types/game';
+
 export interface PlayerAvatarHandle {
   root: THREE.Group;
   rig: THREE.Group;
@@ -20,6 +22,9 @@ export interface PlayerAvatarHandle {
   rightEye: THREE.Mesh;
   outfitMat: THREE.MeshStandardMaterial;
   ringMat: THREE.MeshBasicMaterial;
+  weaponAnchor: THREE.Group;
+  weaponMeshes: Partial<Record<ItemKind, THREE.Group>>;
+  currentWeapon: ItemKind | null;
   waveTimer: number;
   disposables: Array<{ dispose: () => void }>;
 }
@@ -288,6 +293,66 @@ export function createToonPlayerAvatar(
   const leftLeg = makeLeg(-1);
   const rightLeg = makeLeg(1);
 
+  // Weapon-in-hand anchor mounted on right hand
+  const weaponAnchor = new THREE.Group();
+  weaponAnchor.position.set(0, -0.23, 0.08);
+  rightArm.elbow.add(weaponAnchor);
+
+  const weaponMeshes: Partial<Record<ItemKind, THREE.Group>> = {};
+
+  // Bonk Bat (tapered wood bat + leather grip + brass ring)
+  const batGroup = new THREE.Group();
+  const batGripGeo = new THREE.CylinderGeometry(0.032, 0.036, 0.24, 10);
+  const batGripMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.9 });
+  const batBarrelGeo = new THREE.CylinderGeometry(0.068, 0.036, 0.62, 12);
+  const batBarrelMat = new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.55, metalness: 0.08 });
+  const batGrip = new THREE.Mesh(batGripGeo, batGripMat);
+  batGrip.rotation.x = Math.PI / 2.2;
+  batGrip.position.set(0, 0.02, 0.12);
+  const batBarrel = new THREE.Mesh(batBarrelGeo, batBarrelMat);
+  batBarrel.rotation.x = Math.PI / 2.2;
+  batBarrel.position.set(0, 0.12, 0.52);
+  batBarrel.castShadow = true;
+  batGroup.add(batGrip, batBarrel);
+  batGroup.visible = false;
+  weaponAnchor.add(batGroup);
+  weaponMeshes.bat = batGroup;
+  disposables.push(batGripGeo, batGripMat, batBarrelGeo, batBarrelMat);
+
+  // Helper for sleek stylized guns
+  function makeGunMesh(bodyColor: string, glowColor: string, length: number, barrelRadius: number) {
+    const g = new THREE.Group();
+    const bodyGeo = new THREE.BoxGeometry(0.11, 0.13, length);
+    const bodyMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.35, metalness: 0.55 });
+    const gripGeo = new THREE.BoxGeometry(0.08, 0.18, 0.09);
+    const gripMat = new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.8 });
+    const tipGeo = new THREE.CylinderGeometry(barrelRadius, barrelRadius, 0.08, 10);
+    const tipMat = new THREE.MeshStandardMaterial({
+      color: glowColor,
+      emissive: glowColor,
+      emissiveIntensity: 1.1,
+      roughness: 0.25,
+    });
+    const body = new THREE.Mesh(bodyGeo, bodyMat);
+    body.position.set(0, 0.04, length * 0.45);
+    body.castShadow = true;
+    const grip = new THREE.Mesh(gripGeo, gripMat);
+    grip.position.set(0, -0.07, 0.06);
+    grip.rotation.x = 0.2;
+    const tip = new THREE.Mesh(tipGeo, tipMat);
+    tip.rotation.x = Math.PI / 2;
+    tip.position.set(0, 0.04, length + 0.02);
+    g.add(body, grip, tip);
+    g.visible = false;
+    weaponAnchor.add(g);
+    disposables.push(bodyGeo, bodyMat, gripGeo, gripMat, tipGeo, tipMat);
+    return g;
+  }
+
+  weaponMeshes.pistol = makeGunMesh('#334155', '#38bdf8', 0.42, 0.045);
+  weaponMeshes.smg = makeGunMesh('#4c1d95', '#c084fc', 0.36, 0.038);
+  weaponMeshes.shotgun = makeGunMesh('#78350f', '#fbbf24', 0.54, 0.062);
+
   return {
     root,
     rig,
@@ -305,9 +370,23 @@ export function createToonPlayerAvatar(
     rightEye,
     outfitMat,
     ringMat,
+    weaponAnchor,
+    weaponMeshes,
+    currentWeapon: null,
     waveTimer: 2.0,
     disposables,
   };
+}
+
+export function setAvatarWeapon(
+  avatar: PlayerAvatarHandle,
+  kind: ItemKind | null
+): void {
+  if (avatar.currentWeapon === kind) return;
+  avatar.currentWeapon = kind;
+  for (const [k, mesh] of Object.entries(avatar.weaponMeshes)) {
+    if (mesh) mesh.visible = k === kind;
+  }
 }
 
 export function animateToonAvatar(

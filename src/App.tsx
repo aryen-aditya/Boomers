@@ -2,8 +2,19 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import LobbyScreen from './components/LobbyScreen';
 import RoomHeader from './components/RoomHeader';
 import DestinationPicker from './components/DestinationPicker';
-import { getDestinationByPlace } from './data/destinations';
-import { loadMuted, saveMuted, playJoinBlip, playSelectBlip } from './utils/sound';
+import { getDestinationByPlace, getRouteX } from './data/destinations';
+import { spawnDefaultNpcs, spawnDefaultPickups } from './realtime/combatLogic';
+import {
+  loadAmbientEnabled,
+  loadMuted,
+  playJoinBlip,
+  playSelectBlip,
+  resolveAmbientKind,
+  saveAmbientEnabled,
+  saveMuted,
+  startAmbient,
+  stopAmbient,
+} from './utils/sound';
 import {
   loadQualitySettings,
   saveQualitySettings,
@@ -23,6 +34,7 @@ export default function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [muted, setMuted] = useState<boolean>(loadMuted);
+  const [ambientEnabled, setAmbientEnabled] = useState<boolean>(loadAmbientEnabled);
   const [quality, setQuality] = useState<QualitySettings>(loadQualitySettings);
   const clientRef = useRef<RoomClient | null>(null);
 
@@ -70,6 +82,14 @@ export default function App() {
     });
   }
 
+  function handleToggleAmbient() {
+    setAmbientEnabled((prev) => {
+      const next = !prev;
+      saveAmbientEnabled(next);
+      return next;
+    });
+  }
+
   function handleChangeQuality(next: QualitySettings) {
     setQuality(next);
     saveQualitySettings(next);
@@ -98,6 +118,40 @@ export default function App() {
     []
   );
 
+  const activeDestForEffect = getDestinationByPlace(roomState?.selectedPlace || null);
+  useEffect(() => {
+    if (!session || roomState?.stage !== 'world') return undefined;
+    clientRef.current?.ensurePickups(spawnDefaultPickups(activeDestForEffect.id, getRouteX));
+    clientRef.current?.ensureNpcs(spawnDefaultNpcs(activeDestForEffect.id, getRouteX));
+    const t = setInterval(() => {
+      clientRef.current?.tickPickups();
+      clientRef.current?.tickNpcs();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [session, roomState?.stage, activeDestForEffect.id]);
+
+  useEffect(() => {
+    if (!session || roomState?.stage !== 'world') {
+      stopAmbient();
+      return undefined;
+    }
+    const kind = resolveAmbientKind(
+      activeDestForEffect.weatherLabel,
+      activeDestForEffect.timeOfDay,
+      Boolean(activeDestForEffect.look.waterColor)
+    );
+    startAmbient(kind, ambientEnabled && !muted);
+    return () => stopAmbient();
+  }, [
+    session,
+    roomState?.stage,
+    activeDestForEffect.weatherLabel,
+    activeDestForEffect.timeOfDay,
+    activeDestForEffect.look.waterColor,
+    ambientEnabled,
+    muted,
+  ]);
+
   if (!session || !roomState) {
     return <LobbyScreen onEnterRoom={handleEnterRoom} />;
   }
@@ -118,8 +172,10 @@ export default function App() {
         localPlayerId={session.player.id}
         players={players}
         muted={muted}
+        ambientEnabled={ambientEnabled}
         quality={quality}
         onToggleMute={handleToggleMute}
+        onToggleAmbient={handleToggleAmbient}
         onChangeQuality={handleChangeQuality}
         onLeave={handleLeave}
       />
@@ -137,12 +193,29 @@ export default function App() {
               destination={activeDest}
               localPlayerId={session.player.id}
               players={players}
+              pickups={roomState.pickups || {}}
+              npcs={roomState.npcs || {}}
+              lastShot={roomState.lastShot || null}
+              feed={roomState.feed || []}
               groupSpark={roomState.groupSpark}
               completedLandmarks={roomState.completedLandmarks}
               activeChallenge={roomState.activeChallenge}
               muted={muted}
               quality={quality}
               onPositionUpdate={handlePositionUpdate}
+              onPickupItem={(id) => clientRef.current?.pickupItem(id)}
+              onEquipItem={(id) => clientRef.current?.equipItem(id)}
+              onMeleeHit={(targetId, kx, kz) => clientRef.current?.meleeHit(targetId, kx, kz)}
+              onNpcMeleeHit={(npcId, dmg, label) => clientRef.current?.npcMeleeHit(npcId, dmg, label)}
+              onFireWeapon={(ox, oz, hx, hz, tk, tid) =>
+                clientRef.current?.fireWeapon(ox, oz, hx, hz, tk, tid)
+              }
+              onMarkAttack={() => clientRef.current?.markAttack()}
+              onUseHeal={(itemId) => clientRef.current?.useHeal(itemId)}
+              onRespawnSelf={(sx, sz) => clientRef.current?.respawnSelf(sx, sz)}
+              onGrabPlayer={(targetId) => clientRef.current?.grabPlayer(targetId)}
+              onThrowPlayer={(vx, vy, vz) => clientRef.current?.throwPlayer(vx, vy, vz)}
+              onBreakFree={() => clientRef.current?.breakFree()}
               onStartChallenge={(c) => clientRef.current?.startChallenge(c)}
               onCastVote={(idx) => clientRef.current?.castVote(idx)}
               onResolveNow={() => clientRef.current?.resolveNow()}

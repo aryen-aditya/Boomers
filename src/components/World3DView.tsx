@@ -13,16 +13,54 @@ import {
 import type {
   ChallengeState,
   Destination,
+  FeedEntry,
   LandmarkItem,
+  NpcState,
   PlayerState,
   QualitySettings,
+  ShotTracer,
+  WorldPickup,
 } from '../types/game';
 import { getRouteX } from '../data/destinations';
 import { buildChallengeForLandmark } from '../data/challenges';
-import { playSparkChime, playUnlockFanfare } from '../utils/sound';
+import {
+  BAT_DAMAGE,
+  FIST_DAMAGE,
+  getWeaponStats,
+  isGunKind,
+  isPickupAvailable,
+} from '../realtime/combatLogic';
+import {
+  playGrabPop,
+  playHealChime,
+  playHitBonk,
+  playKoPop,
+  playLaserShot,
+  playNpcKo,
+  playPickupPop,
+  playRespawnChime,
+  playRideExit,
+  playRideLaunch,
+  playSparkChime,
+  playSwingWhoosh,
+  playUnlockFanfare,
+  playYeetWhoosh,
+} from '../utils/sound';
+import {
+  computeRidePose,
+  createActiveRide,
+  getRideMeta,
+  type ActiveRideState,
+} from '../world/rides';
 import ChallengeModal from './ChallengeModal';
+import CombatHud from './CombatHud';
 import TouchJoystick from './TouchJoystick';
 import MinimapHud from './MinimapHud';
+import {
+  createPickupVisual,
+  disposePickupVisual,
+  type PickupVisual,
+} from '../world/pickups';
 import { buildTerrainAndPath, getTerrainHeight } from '../world/terrain';
 import {
   getWalkableHeight,
@@ -38,6 +76,7 @@ import {
   animateToonAvatar,
   buildInstancedNpcs,
   createToonPlayerAvatar,
+  setAvatarWeapon,
   type PlayerAvatarHandle,
 } from '../world/characters';
 import { buildParticlesAndWeather } from '../world/particlesAndWeather';
@@ -46,6 +85,10 @@ interface World3DViewProps {
   destination: Destination;
   localPlayerId: string;
   players: PlayerState[];
+  pickups: Record<string, WorldPickup>;
+  npcs: Record<string, NpcState>;
+  lastShot: ShotTracer | null;
+  feed: FeedEntry[];
   groupSpark: number;
   completedLandmarks: string[];
   activeChallenge: ChallengeState | null;
@@ -58,6 +101,24 @@ interface World3DViewProps {
     vy: number,
     facing: number
   ) => void;
+  onPickupItem: (pickupId: string) => void;
+  onEquipItem: (itemId: string | null) => void;
+  onMeleeHit: (targetId: string, knockX: number, knockZ: number) => void;
+  onNpcMeleeHit: (npcId: string, damage: number, weaponLabel: string) => void;
+  onFireWeapon: (
+    originX: number,
+    originZ: number,
+    hitX: number,
+    hitZ: number,
+    targetKind: 'player' | 'npc' | 'none',
+    targetId: string | null
+  ) => void;
+  onMarkAttack: () => void;
+  onUseHeal: (itemId?: string | null) => void;
+  onRespawnSelf: (spawnX: number, spawnZ: number) => void;
+  onGrabPlayer: (targetId: string) => void;
+  onThrowPlayer: (vx: number, vy: number, vz: number) => void;
+  onBreakFree: () => void;
   onStartChallenge: (challenge: Omit<ChallengeState, 'votes' | 'resolved'>) => void;
   onCastVote: (optionIndex: number) => void;
   onResolveNow: () => void;
@@ -69,12 +130,27 @@ export default function World3DView({
   destination,
   localPlayerId,
   players,
+  pickups,
+  npcs,
+  lastShot,
+  feed,
   groupSpark,
   completedLandmarks,
   activeChallenge,
   muted,
   quality,
   onPositionUpdate,
+  onPickupItem,
+  onEquipItem,
+  onMeleeHit,
+  onNpcMeleeHit,
+  onFireWeapon,
+  onMarkAttack,
+  onUseHeal,
+  onRespawnSelf,
+  onGrabPlayer,
+  onThrowPlayer,
+  onBreakFree,
   onStartChallenge,
   onCastVote,
   onResolveNow,
@@ -87,6 +163,17 @@ export default function World3DView({
   const [introActive, setIntroActive] = useState(!quality.reducedMotion);
   const [celebrating, setCelebrating] = useState(false);
   const [nearbyLandmark, setNearbyLandmark] = useState<LandmarkItem | null>(null);
+  const [nearbyPickup, setNearbyPickup] = useState<WorldPickup | null>(null);
+  const [nearbyPlayer, setNearbyPlayer] = useState<PlayerState | null>(null);
+  const [attackCooldown, setAttackCooldown] = useState(false);
+  const [activeRide, setActiveRide] = useState<ActiveRideState | null>(null);
+  const [ridePhase, setRidePhase] = useState<string>('');
+  const [rideProgress, setRideProgress] = useState(0);
+  const activeRideRef = useRef<ActiveRideState | null>(null);
+  const rideFovBoostRef = useRef(0);
+  const lastRideUiTickRef = useRef(0);
+  const hitStopRef = useRef(0);
+  const shakeRef = useRef(0);
   const introTimerRef = useRef(quality.reducedMotion ? 0 : 2.5);
   const particlesApiRef = useRef<ReturnType<typeof buildParticlesAndWeather> | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -95,6 +182,15 @@ export default function World3DView({
   const [minimapPos, setMinimapPos] = useState({ x: getRouteX(56), z: 56 });
   const [offscreenNum, setOffscreenNum] = useState<number | null>(null);
   const nearbyRef = useRef<LandmarkItem | null>(null);
+  const nearbyPickupRef = useRef<WorldPickup | null>(null);
+  const nearbyPlayerRef = useRef<PlayerState | null>(null);
+  const pickupsRef = useRef<Record<string, WorldPickup>>(pickups);
+  const npcsRef = useRef<Record<string, NpcState>>(npcs);
+  const lastShotRef = useRef<ShotTracer | null>(lastShot);
+  const lastRenderedShotIdRef = useRef<string | null>(null);
+  const lastKnockTsRef = useRef<number>(0);
+  const prevAliveRef = useRef<boolean>(true);
+  const attackCooldownRef = useRef(false);
   const completedRef = useRef<string[]>(completedLandmarks);
   const activeChallengeRef = useRef<ChallengeState | null>(activeChallenge);
   const playersRef = useRef<PlayerState[]>(players);
@@ -112,6 +208,258 @@ export default function World3DView({
   useEffect(() => {
     playersRef.current = players;
   }, [players]);
+
+  useEffect(() => {
+    pickupsRef.current = pickups;
+  }, [pickups]);
+
+  useEffect(() => {
+    npcsRef.current = npcs;
+  }, [npcs]);
+
+  useEffect(() => {
+    lastShotRef.current = lastShot;
+  }, [lastShot]);
+
+  const localMe = players.find((p) => p.id === localPlayerId) || null;
+
+  useEffect(() => {
+    if (!localMe) return;
+    if (prevAliveRef.current && !localMe.alive) {
+      playKoPop(muted);
+    }
+    prevAliveRef.current = localMe.alive;
+  }, [localMe?.alive, muted]);
+
+  const handleAttack = () => {
+    const meNow = playersRef.current.find((p) => p.id === localPlayerId);
+    if (!meNow || !meNow.alive || meNow.carriedBy || attackCooldownRef.current) return;
+    const equipped = meNow.inventory.find((it) => it.id === meNow.equippedId);
+    const pos = posRef.current;
+
+    // Ranged gun attack
+    if (equipped && isGunKind(equipped.kind)) {
+      const stats = getWeaponStats(equipped.kind);
+      if (!stats) return;
+      attackCooldownRef.current = true;
+      setAttackCooldown(true);
+      setTimeout(() => {
+        attackCooldownRef.current = false;
+        setAttackCooldown(false);
+      }, stats.cooldownMs);
+
+      const dirX = Math.sin(pos.facing);
+      const dirZ = Math.cos(pos.facing);
+      let targetKind: 'player' | 'npc' | 'none' = 'none';
+      let targetId: string | null = null;
+      let hitX = pos.x + dirX * stats.range;
+      let hitZ = pos.z + dirZ * stats.range;
+      let bestDist = stats.range;
+
+      // Soft auto-aim cone toward players in front
+      for (const p of playersRef.current) {
+        if (p.id === localPlayerId || !p.alive) continue;
+        const dx = p.x - pos.x;
+        const dz = p.y - pos.z;
+        const d = Math.hypot(dx, dz);
+        if (d > bestDist || d < 0.2) continue;
+        const dot = (dx * dirX + dz * dirZ) / d;
+        if (dot > 0.72) {
+          bestDist = d;
+          targetKind = 'player';
+          targetId = p.id;
+          hitX = p.x;
+          hitZ = p.y;
+        }
+      }
+      // Soft auto-aim cone toward live NPCs in front
+      for (const npc of Object.values(npcsRef.current || {})) {
+        if (!npc.alive) continue;
+        const dx = npc.x - pos.x;
+        const dz = npc.z - pos.z;
+        const d = Math.hypot(dx, dz);
+        if (d > bestDist || d < 0.2) continue;
+        const dot = (dx * dirX + dz * dirZ) / d;
+        if (dot > 0.7) {
+          bestDist = d;
+          targetKind = 'npc';
+          targetId = npc.id;
+          hitX = npc.x;
+          hitZ = npc.z;
+        }
+      }
+
+      playLaserShot(muted, equipped.kind === 'shotgun');
+      shakeRef.current = Math.max(shakeRef.current, equipped.kind === 'shotgun' ? 0.34 : 0.14);
+      if (targetKind === 'npc' && targetId) {
+        const npc = npcsRef.current[targetId];
+        if (npc && npc.hp - stats.damage <= 0) {
+          playNpcKo(muted);
+          hitStopRef.current = 0.055;
+        }
+      }
+      particlesApiRef.current?.spawnPuff(hitX, pos.y + 1, hitZ);
+      onFireWeapon(pos.x, pos.z, hitX, hitZ, targetKind, targetId);
+      return;
+    }
+
+    // Melee bonk attack
+    attackCooldownRef.current = true;
+    setAttackCooldown(true);
+    setTimeout(() => {
+      attackCooldownRef.current = false;
+      setAttackCooldown(false);
+    }, 360);
+
+    const isBat = equipped?.kind === 'bat';
+    const range = isBat ? 4.4 : 3.3;
+    const dmg = isBat ? BAT_DAMAGE : FIST_DAMAGE;
+
+    let bestTarget: PlayerState | null = null;
+    let bestDist = Infinity;
+    for (const p of playersRef.current) {
+      if (p.id === localPlayerId || !p.alive) continue;
+      const d = Math.hypot(p.x - pos.x, p.y - pos.z);
+      if (d < range && d < bestDist) {
+        bestDist = d;
+        bestTarget = p;
+      }
+    }
+    if (bestTarget) {
+      const dx = bestTarget.x - pos.x;
+      const dz = bestTarget.y - pos.z;
+      const len = Math.hypot(dx, dz) || 1;
+      const power = isBat ? 18 : 11;
+      onMeleeHit(bestTarget.id, (dx / len) * power, (dz / len) * power);
+      playHitBonk(muted, isBat);
+      hitStopRef.current = isBat ? 0.055 : 0.038;
+      shakeRef.current = Math.max(shakeRef.current, isBat ? 0.32 : 0.18);
+      particlesApiRef.current?.spawnPuff(bestTarget.x, pos.y + 1, bestTarget.y);
+      return;
+    }
+
+    // Also allow bonking killable NPCs!
+    let bestNpc: NpcState | null = null;
+    let bestNpcDist = Infinity;
+    for (const npc of Object.values(npcsRef.current || {})) {
+      if (!npc.alive) continue;
+      const d = Math.hypot(npc.x - pos.x, npc.z - pos.z);
+      if (d < range && d < bestNpcDist) {
+        bestNpcDist = d;
+        bestNpc = npc;
+      }
+    }
+    if (bestNpc) {
+      if (bestNpc.hp - dmg <= 0) {
+        playNpcKo(muted);
+        hitStopRef.current = 0.06;
+        shakeRef.current = Math.max(shakeRef.current, 0.36);
+      } else {
+        playHitBonk(muted, isBat);
+        hitStopRef.current = isBat ? 0.048 : 0.03;
+        shakeRef.current = Math.max(shakeRef.current, isBat ? 0.28 : 0.16);
+      }
+      particlesApiRef.current?.spawnPuff(bestNpc.x, pos.y + 1, bestNpc.z);
+      onNpcMeleeHit(bestNpc.id, dmg, isBat ? 'Bonk Bat' : 'Fists');
+    } else {
+      onMarkAttack();
+      playSwingWhoosh(muted);
+    }
+  };
+
+  const handlePickup = () => {
+    if (!localMe || !localMe.alive || !nearbyPickupRef.current) return;
+    playPickupPop(muted);
+    onPickupItem(nearbyPickupRef.current.id);
+  };
+
+  const handleGrabOrThrow = () => {
+    const meNow = playersRef.current.find((p) => p.id === localPlayerId);
+    if (!meNow || !meNow.alive || meNow.carriedBy) return;
+    if (meNow.carryingId) {
+      const f = posRef.current.facing;
+      const power = 21;
+      playYeetWhoosh(muted);
+      shakeRef.current = Math.max(shakeRef.current, 0.22);
+      onThrowPlayer(Math.sin(f) * power, 11.5, Math.cos(f) * power);
+      return;
+    }
+    const target = nearbyPlayerRef.current;
+    if (target) {
+      playGrabPop(muted);
+      onGrabPlayer(target.id);
+    }
+  };
+
+  const handleBreakFree = () => {
+    const meNow = playersRef.current.find((p) => p.id === localPlayerId);
+    if (!meNow?.carriedBy) return;
+    playSwingWhoosh(muted);
+    onBreakFree();
+  };
+
+  const handleExitRide = () => {
+    if (!activeRideRef.current) return;
+    activeRideRef.current = null;
+    rideFovBoostRef.current = 0;
+    posRef.current.vx = 0;
+    posRef.current.vy = 0;
+    posRef.current.vz = 0;
+    posRef.current.grounded = true;
+    setActiveRide(null);
+    setRidePhase('');
+    setRideProgress(0);
+    playRideExit(muted);
+  };
+
+  const handleToggleRide = () => {
+    if (activeRideRef.current) {
+      handleExitRide();
+      return;
+    }
+    const lm = nearbyRef.current;
+    const meNow = playersRef.current.find((p) => p.id === localPlayerId);
+    if (!lm || !meNow?.alive || meNow.carriedBy) return;
+    const anchorY = getWalkableHeight(lm.x, lm.z, Boolean(destination.look.waterColor));
+    const ride = createActiveRide(lm, anchorY, performance.now());
+    activeRideRef.current = ride;
+    setActiveRide(ride);
+    setRidePhase(getRideMeta(ride.style).title);
+    setRideProgress(0);
+    playRideLaunch(muted);
+  };
+
+  const handleHeal = () => {
+    if (!localMe || !localMe.alive || localMe.hp >= localMe.maxHp) return;
+    const hasHeal = localMe.inventory.some(
+      (it) => it.kind === 'medkit' || it.kind === 'bandage'
+    );
+    if (!hasHeal) return;
+    playHealChime(muted);
+    onUseHeal(null);
+  };
+
+  const handleRespawnNow = () => {
+    const spawnX = getRouteX(56) + (Math.random() - 0.5) * 3;
+    const spawnZ = 56 + (Math.random() - 0.5) * 3;
+    posRef.current.x = spawnX;
+    posRef.current.z = spawnZ;
+    posRef.current.vx = 0;
+    posRef.current.vz = 0;
+    posRef.current.vy = 0;
+    posRef.current.grounded = true;
+    playRespawnChime(muted);
+    onRespawnSelf(spawnX, spawnZ);
+  };
+
+  useEffect(() => {
+    if (!localMe || localMe.alive || !localMe.respawnAt) return undefined;
+    const wait = Math.max(0, localMe.respawnAt - Date.now());
+    const t = setTimeout(() => {
+      handleRespawnNow();
+    }, wait + 60);
+    return () => clearTimeout(t);
+  }, [localMe?.alive, localMe?.respawnAt]);
 
   useEffect(() => {
     const prevSpark = prevSparkRef.current;
@@ -187,12 +535,37 @@ export default function World3DView({
         keysRef.current.add(k);
       } else if (k === ' ') {
         e.preventDefault();
-        jumpBufferRef.current = 0.12;
+        const meNow = playersRef.current.find((p) => p.id === localPlayerId);
+        if (meNow?.carriedBy) {
+          handleBreakFree();
+        } else {
+          jumpBufferRef.current = 0.12;
+        }
+      } else if (k === 'g') {
+        e.preventDefault();
+        handleGrabOrThrow();
+      } else if (k === 'r') {
+        e.preventDefault();
+        handleToggleRide();
       } else if (k === 'e' || k === 'enter') {
         if (nearbyRef.current) {
           e.preventDefault();
           onStartChallenge(buildChallengeForLandmark(destination, nearbyRef.current));
         }
+      } else if (k === 'f') {
+        e.preventDefault();
+        handleAttack();
+      } else if (k === 'q') {
+        e.preventDefault();
+        handlePickup();
+      } else if (k === 'h') {
+        e.preventDefault();
+        handleHeal();
+      } else if (['1', '2', '3', '4'].includes(k)) {
+        const idx = Number(k) - 1;
+        const meNow = playersRef.current.find((p) => p.id === localPlayerId);
+        const item = meNow?.inventory?.[idx];
+        if (item) onEquipItem(item.id);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
@@ -293,6 +666,9 @@ export default function World3DView({
     scene.add(localAvatar.root);
 
     const remoteAvatars = new Map<string, { handle: PlayerAvatarHandle; labelEl: HTMLDivElement }>();
+    const npcAvatars = new Map<string, { handle: PlayerAvatarHandle; labelEl: HTMLDivElement }>();
+    const pickupVisuals = new Map<string, PickupVisual>();
+    const activeTracers: { mesh: THREE.Mesh; ttl: number; maxTtl: number }[] = [];
     const localLabelEl = document.createElement('div');
     localLabelEl.className =
       'absolute px-2 py-0.5 rounded-full bg-amber-400/95 text-slate-950 text-[11px] font-bold shadow pointer-events-none whitespace-nowrap -translate-x-1/2 -translate-y-full';
@@ -435,8 +811,17 @@ export default function World3DView({
       }
 
       const dtMs = now - lastTime;
-      const dt = Math.min(0.05, dtMs / 1000);
+      const rawDt = Math.min(0.05, dtMs / 1000);
       lastTime = now;
+      if (shakeRef.current > 0) {
+        shakeRef.current = Math.max(0, shakeRef.current - rawDt * 2.2);
+      }
+      if (hitStopRef.current > 0 && !quality.reducedMotion) {
+        hitStopRef.current = Math.max(0, hitStopRef.current - rawDt);
+        pipeline.render();
+        return;
+      }
+      const dt = rawDt;
       const timeSec = now / 1000;
 
       // Dynamic resolution scaler (0.6 - 1.0)
@@ -476,7 +861,14 @@ export default function World3DView({
       const sinY = Math.sin(yaw);
       const pos = posRef.current;
       const preCheck = resolveObstacleCollisions(pos.x, pos.z, 0.45, physicsConfig);
-      const maxSpeed = (isSprinting ? 15.8 : 11.2) * (preCheck.inShallowWater ? 0.65 : 1);
+      const lpPre = playersRef.current.find((p) => p.id === localPlayerId);
+      const isCarrying = Boolean(lpPre?.carryingId);
+      const isCarried = Boolean(lpPre?.carriedBy);
+      const isDead = lpPre ? !lpPre.alive : false;
+      const maxSpeed =
+        (isDead || isCarried ? 0 : isSprinting ? 15.8 : 11.2) *
+        (isCarrying ? 0.78 : 1) *
+        (preCheck.inShallowWater ? 0.65 : 1);
       const targetVx = (ix * cosY + iz * sinY) * maxSpeed;
       const targetVz = (-ix * sinY + iz * cosY) * maxSpeed;
 
@@ -530,6 +922,42 @@ export default function World3DView({
         pos.facing = Math.atan2(pos.vx, pos.vz);
       }
 
+      // Override local pose while riding a location thrill ride!
+      const rideNow = activeRideRef.current;
+      if (rideNow) {
+        const elapsed = (now - rideNow.startedAt) / 1000;
+        const pose = computeRidePose(rideNow, elapsed);
+        pos.x = pose.x;
+        pos.y = Math.max(getWalkableHeight(pose.x, pose.z, hasWater) + 0.25, pose.y);
+        pos.z = pose.z;
+        pos.vx = 0;
+        pos.vy = 0;
+        pos.vz = 0;
+        pos.facing = pose.facing;
+        pos.grounded = false;
+        rideFovBoostRef.current = pose.fovBoost;
+        if (Math.random() < 0.28) {
+          particlesApi.spawnPuff(pos.x, pos.y, pos.z);
+        }
+        if (now - lastRideUiTickRef.current > 100) {
+          lastRideUiTickRef.current = now;
+          setRidePhase(pose.phaseLabel);
+          setRideProgress(pose.progress);
+        }
+        if (pose.done) {
+          activeRideRef.current = null;
+          rideFovBoostRef.current = 0;
+          pos.y = getWalkableHeight(pos.x, pos.z, hasWater);
+          pos.grounded = true;
+          setActiveRide(null);
+          setRidePhase('');
+          setRideProgress(0);
+          playRideExit(muted);
+        }
+      } else {
+        rideFovBoostRef.current = 0;
+      }
+
       // Keep local player name/color synced if hydrated after mount
       const lpNow = playersRef.current.find((p) => p.id === localPlayerId);
       if (lpNow) {
@@ -539,6 +967,148 @@ export default function World3DView({
         }
         localAvatar.outfitMat.color.set(lpNow.color);
         localAvatar.ringMat.color.set(lpNow.color);
+        // Apply incoming knockback / throw impulse when hit or yeeted by a friend
+        if (lpNow.knockTs && lpNow.knockTs > lastKnockTsRef.current) {
+          lastKnockTsRef.current = lpNow.knockTs;
+          pos.vx += lpNow.knockVx || 0;
+          pos.vz += lpNow.knockVz || 0;
+          pos.vy = Math.max(pos.vy, lpNow.throwVy ?? 4.2);
+          pos.grounded = false;
+          shakeRef.current = Math.max(shakeRef.current, 0.3);
+          particlesApi.spawnPuff(pos.x, pos.y + 0.6, pos.z);
+        }
+        // If being carried by a friend, snap cleanly above their head!
+        if (lpNow.carriedBy) {
+          const carrier = playersRef.current.find((p) => p.id === lpNow.carriedBy);
+          if (carrier) {
+            const cy = getWalkableHeight(carrier.x, carrier.y, hasWater);
+            pos.x = carrier.x;
+            pos.z = carrier.y;
+            pos.y = cy + 2.15 + Math.sin(timeSec * 7) * 0.08;
+            pos.vx = 0;
+            pos.vz = 0;
+            pos.grounded = false;
+          }
+        }
+        // Subtle hit flash & KO tumble
+        const recentlyHit = Boolean(lpNow.lastHitAt && Date.now() - lpNow.lastHitAt < 220);
+        localAvatar.outfitMat.emissive.set(recentlyHit ? '#ef4444' : '#000000');
+        localAvatar.outfitMat.emissiveIntensity = recentlyHit ? 0.85 : 0;
+        localAvatar.root.rotation.x = lpNow.alive ? 0 : Math.PI / 2;
+        const localEquippedKind =
+          lpNow.inventory.find((it) => it.id === lpNow.equippedId)?.kind ?? null;
+        setAvatarWeapon(localAvatar, localEquippedKind);
+      }
+
+      // Sync and animate ground pickups
+      const nowEpoch = Date.now();
+      const activePickups = pickupsRef.current || {};
+      let closestPickup: WorldPickup | null = null;
+      let closestPickupDist = Infinity;
+      for (const p of Object.values(activePickups)) {
+        let vis = pickupVisuals.get(p.id);
+        if (!vis) {
+          const py = getWalkableHeight(p.x, p.z, hasWater);
+          vis = createPickupVisual(p, py);
+          scene.add(vis.group);
+          pickupVisuals.set(p.id, vis);
+        }
+        const avail = isPickupAvailable(p, nowEpoch);
+        vis.group.visible = avail;
+        if (avail) {
+          vis.body.position.y = 0.85 + Math.sin(timeSec * 3.2 + p.x) * 0.14;
+          vis.body.rotation.y = timeSec * 1.4;
+          const d = Math.hypot(pos.x - p.x, pos.z - p.z);
+          if (d < 3.2 && d < closestPickupDist) {
+            closestPickupDist = d;
+            closestPickup = p;
+          }
+        }
+      }
+      if ((closestPickup?.id ?? null) !== (nearbyPickupRef.current?.id ?? null)) {
+        nearbyPickupRef.current = closestPickup;
+        setNearbyPickup(closestPickup);
+      }
+
+      // Sync and animate killable sandbox NPCs
+      for (const npc of Object.values(npcsRef.current || {})) {
+        let entry = npcAvatars.get(npc.id);
+        if (!entry) {
+          const handle = createToonPlayerAvatar(npc.color, npc.name.length + 2);
+          const labelEl = document.createElement('div');
+          labelEl.className =
+            'absolute px-1.5 py-0.5 rounded-full bg-slate-950/80 border border-slate-600/80 text-slate-200 text-[10px] font-medium shadow pointer-events-none whitespace-nowrap -translate-x-1/2 -translate-y-full';
+          labelsContainerRef.current?.appendChild(labelEl);
+          scene.add(handle.root);
+          entry = { handle, labelEl };
+          npcAvatars.set(npc.id, entry);
+        }
+        const nPct = Math.max(0, Math.min(100, Math.round((npc.hp / npc.maxHp) * 100)));
+        const nBarColor = nPct > 60 ? '#34d399' : nPct > 30 ? '#fbbf24' : '#fb7185';
+        const wantedNpcKey = `${npc.name}|${npc.alive ? nPct : 'KO'}`;
+        if (entry.labelEl.dataset.hpKey !== wantedNpcKey) {
+          entry.labelEl.dataset.hpKey = wantedNpcKey;
+          entry.labelEl.replaceChildren();
+          const nameDiv = document.createElement('div');
+          nameDiv.className = npc.alive ? 'leading-none' : 'leading-none text-rose-300 font-bold';
+          nameDiv.textContent = npc.alive ? npc.name : `${npc.name} • KO`;
+          entry.labelEl.appendChild(nameDiv);
+          if (npc.alive && nPct < 100) {
+            const track = document.createElement('div');
+            track.className = 'w-12 h-1 rounded-full bg-slate-800/90 mt-1 overflow-hidden mx-auto';
+            const fill = document.createElement('div');
+            fill.className = 'h-full rounded-full transition-all duration-150';
+            fill.style.width = `${nPct}%`;
+            fill.style.background = nBarColor;
+            track.appendChild(fill);
+            entry.labelEl.appendChild(track);
+          }
+        }
+        const ny = getWalkableHeight(npc.x, npc.z, hasWater);
+        const wander = npc.alive ? Math.sin(timeSec * 0.9 + npc.homeZ) * 1.1 : 0;
+        entry.handle.root.position.set(npc.x + wander, ny, npc.z);
+        entry.handle.root.rotation.x = npc.alive ? 0 : Math.PI / 2;
+        const nRecentlyHit = Boolean(npc.lastHitAt && nowEpoch - npc.lastHitAt < 220);
+        entry.handle.outfitMat.emissive.set(nRecentlyHit ? '#ef4444' : '#000000');
+        entry.handle.outfitMat.emissiveIntensity = nRecentlyHit ? 0.9 : 0;
+        animateToonAvatar(entry.handle, dt, timeSec, npc.alive ? 1.5 : 0, 0, true);
+      }
+
+      // Render glowing tracer bolt when any player fires a gun
+      const shot = lastShotRef.current;
+      if (shot && shot.id !== lastRenderedShotIdRef.current) {
+        lastRenderedShotIdRef.current = shot.id;
+        const sy = getWalkableHeight(shot.x, shot.z, hasWater) + 1.25;
+        const ty = getWalkableHeight(shot.tx, shot.tz, hasWater) + 1.25;
+        const startV = new THREE.Vector3(shot.x, sy, shot.z);
+        const endV = new THREE.Vector3(shot.tx, ty, shot.tz);
+        const len = Math.max(0.4, startV.distanceTo(endV));
+        const beamGeo = new THREE.CylinderGeometry(0.055, 0.055, len, 6);
+        const beamMat = new THREE.MeshBasicMaterial({
+          color: shot.color,
+          transparent: true,
+          opacity: 0.92,
+        });
+        const beam = new THREE.Mesh(beamGeo, beamMat);
+        beam.position.copy(startV).add(endV).multiplyScalar(0.5);
+        beam.quaternion.setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0),
+          endV.clone().sub(startV).normalize()
+        );
+        scene.add(beam);
+        activeTracers.push({ mesh: beam, ttl: 0.18, maxTtl: 0.18 });
+      }
+      for (let i = activeTracers.length - 1; i >= 0; i--) {
+        const tr = activeTracers[i];
+        tr.ttl -= dt;
+        const mat = tr.mesh.material as THREE.MeshBasicMaterial;
+        mat.opacity = Math.max(0, tr.ttl / tr.maxTtl);
+        if (tr.ttl <= 0) {
+          scene.remove(tr.mesh);
+          tr.mesh.geometry.dispose();
+          mat.dispose();
+          activeTracers.splice(i, 1);
+        }
       }
 
       localAvatar.root.position.set(pos.x, pos.y, pos.z);
@@ -562,14 +1132,56 @@ export default function World3DView({
           entry = { handle, labelEl };
           remoteAvatars.set(rp.id, entry);
         }
-        const ry = getWalkableHeight(rp.x, rp.y, hasWater);
-        entry.handle.root.position.x += (rp.x - entry.handle.root.position.x) * 0.25;
-        entry.handle.root.position.y += (ry - entry.handle.root.position.y) * 0.25;
-        entry.handle.root.position.z += (rp.y - entry.handle.root.position.z) * 0.25;
+        let targetRx = rp.x;
+        let targetRy = getWalkableHeight(rp.x, rp.y, hasWater);
+        let targetRz = rp.y;
+        if (rp.carriedBy) {
+          const carrier = playersRef.current.find((p) => p.id === rp.carriedBy);
+          if (carrier) {
+            targetRx = carrier.id === localPlayerId ? pos.x : carrier.x;
+            targetRz = carrier.id === localPlayerId ? pos.z : carrier.y;
+            const cBaseY =
+              carrier.id === localPlayerId
+                ? pos.y
+                : getWalkableHeight(carrier.x, carrier.y, hasWater);
+            targetRy = cBaseY + 2.15 + Math.sin(timeSec * 7) * 0.08;
+          }
+        }
+        entry.handle.root.position.x += (targetRx - entry.handle.root.position.x) * (rp.carriedBy ? 0.55 : 0.25);
+        entry.handle.root.position.y += (targetRy - entry.handle.root.position.y) * (rp.carriedBy ? 0.55 : 0.25);
+        entry.handle.root.position.z += (targetRz - entry.handle.root.position.z) * (rp.carriedBy ? 0.55 : 0.25);
         const rSpeed = Math.hypot(rp.vx || 0, rp.vy || 0);
         if (rSpeed > 0.35) {
           entry.handle.root.rotation.y = Math.atan2(rp.vx, rp.vy);
         }
+        entry.handle.root.rotation.x = rp.alive ? 0 : Math.PI / 2;
+        const rRecentlyHit = Boolean(rp.lastHitAt && Date.now() - rp.lastHitAt < 220);
+        entry.handle.outfitMat.emissive.set(rRecentlyHit ? '#ef4444' : '#000000');
+        entry.handle.outfitMat.emissiveIntensity = rRecentlyHit ? 0.85 : 0;
+        const rHpPct = Math.max(0, Math.min(100, Math.round((rp.hp / rp.maxHp) * 100)));
+        const rBarColor = rHpPct > 60 ? '#34d399' : rHpPct > 30 ? '#fbbf24' : '#fb7185';
+        const wantedKey = `${rp.name}|${rp.alive ? rHpPct : 'KO'}`;
+        if (entry.labelEl.dataset.hpKey !== wantedKey) {
+          entry.labelEl.dataset.hpKey = wantedKey;
+          entry.labelEl.replaceChildren();
+          const nameDiv = document.createElement('div');
+          nameDiv.className = rp.alive ? 'leading-none' : 'leading-none text-rose-300 font-bold';
+          nameDiv.textContent = rp.alive ? rp.name : `${rp.name} • KO`;
+          entry.labelEl.appendChild(nameDiv);
+          if (rp.alive) {
+            const track = document.createElement('div');
+            track.className = 'w-14 h-1 rounded-full bg-slate-800/90 mt-1 overflow-hidden mx-auto';
+            const fill = document.createElement('div');
+            fill.className = 'h-full rounded-full transition-all duration-150';
+            fill.style.width = `${rHpPct}%`;
+            fill.style.background = rBarColor;
+            track.appendChild(fill);
+            entry.labelEl.appendChild(track);
+          }
+        }
+        const remoteEquippedKind =
+          rp.inventory?.find((it) => it.id === rp.equippedId)?.kind ?? null;
+        setAvatarWeapon(entry.handle, remoteEquippedKind);
         animateToonAvatar(entry.handle, dt, timeSec, rSpeed, 0, true);
       }
       for (const [id, entry] of remoteAvatars.entries()) {
@@ -579,6 +1191,24 @@ export default function World3DView({
           entry.labelEl.remove();
           remoteAvatars.delete(id);
         }
+      }
+
+      // Check closest grabbable friend (~3.8 units)
+      let closestPlayer: PlayerState | null = null;
+      let closestPlayerDist = Infinity;
+      if (lpNow && lpNow.alive && !lpNow.carryingId && !lpNow.carriedBy) {
+        for (const rp of playersRef.current) {
+          if (rp.id === localPlayerId || !rp.alive || rp.carriedBy || rp.carryingId) continue;
+          const d = Math.hypot(rp.x - pos.x, rp.y - pos.z);
+          if (d < 3.8 && d < closestPlayerDist) {
+            closestPlayerDist = d;
+            closestPlayer = rp;
+          }
+        }
+      }
+      if ((closestPlayer?.id ?? null) !== (nearbyPlayerRef.current?.id ?? null)) {
+        nearbyPlayerRef.current = closestPlayer;
+        setNearbyPlayer(closestPlayer);
       }
 
       if (now - lastSyncRef.current > 95) {
@@ -615,14 +1245,15 @@ export default function World3DView({
         camera.lookAt(pos.x, pos.y + 1.4, pos.z);
         if (introTimerRef.current <= 0) setIntroActive(false);
       } else {
-        const targetFov = speed > 2 ? 59 : 54;
+        const targetFov = (speed > 2 ? 59 : 54) + rideFovBoostRef.current;
         if (Math.abs(camera.fov - targetFov) > 0.05) {
           camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6);
           camera.updateProjectionMatrix();
         }
         const { pitch, distance } = orbitRef.current;
-        const shakeX = pFx.shake ? (Math.random() - 0.5) * pFx.shake : 0;
-        const shakeY = pFx.shake ? (Math.random() - 0.5) * pFx.shake : 0;
+        const totalShake = quality.reducedMotion ? 0 : Math.max(pFx.shake || 0, shakeRef.current);
+        const shakeX = totalShake ? (Math.random() - 0.5) * totalShake : 0;
+        const shakeY = totalShake ? (Math.random() - 0.5) * totalShake : 0;
         const camX = pos.x + Math.sin(yaw) * Math.cos(pitch) * distance + shakeX;
         const camZ = pos.z + Math.cos(yaw) * Math.cos(pitch) * distance;
         const camY =
@@ -654,6 +1285,9 @@ export default function World3DView({
       };
       updateLabel(localAvatar.root.position, localLabelEl);
       for (const entry of remoteAvatars.values()) {
+        updateLabel(entry.handle.root.position, entry.labelEl);
+      }
+      for (const entry of npcAvatars.values()) {
         updateLabel(entry.handle.root.position, entry.labelEl);
       }
 
@@ -739,6 +1373,19 @@ export default function World3DView({
         for (const d of entry.handle.disposables) d.dispose();
         entry.labelEl.remove();
       }
+      for (const entry of npcAvatars.values()) {
+        for (const d of entry.handle.disposables) d.dispose();
+        entry.labelEl.remove();
+      }
+      for (const tr of activeTracers) {
+        scene.remove(tr.mesh);
+        tr.mesh.geometry.dispose();
+        (tr.mesh.material as THREE.Material).dispose();
+      }
+      for (const vis of pickupVisuals.values()) {
+        disposePickupVisual(vis);
+      }
+      pickupVisuals.clear();
       for (const d of [
         ...sky.disposables,
         ...terrain.disposables,
@@ -941,23 +1588,60 @@ export default function World3DView({
           </div>
         )}
 
-        {nearbyLandmark ? (
-          <div className="absolute bottom-3 right-3 sm:bottom-5 sm:right-5 z-20 max-w-[220px] sm:max-w-xs rounded-2xl bg-slate-950/92 border border-amber-400/60 backdrop-blur-md p-3 sm:p-4 shadow-xl space-y-2">
+        {/* Active Thrill Ride Overlay */}
+        {activeRide && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,320px)] rounded-2xl bg-slate-950/90 border border-sky-400/60 backdrop-blur-md p-3 shadow-2xl space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-mono-badge font-semibold uppercase tracking-wider text-amber-400">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-sky-300 truncate">
+                  {getRideMeta(activeRide.style).title}
+                </div>
+                <div className="text-[11px] text-slate-300 truncate">
+                  {ridePhase || 'Hold on!'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleExitRide}
+                className="min-h-8 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-slate-100 cursor-pointer shrink-0"
+              >
+                Exit (R)
+              </button>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-sky-400 to-amber-400 transition-all duration-100"
+                style={{ width: `${Math.round(rideProgress * 100)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {nearbyLandmark && !activeRide && (
+          <div className="absolute top-14 right-3 sm:top-4 sm:right-4 z-20 max-w-[225px] sm:max-w-[255px] rounded-2xl bg-slate-950/90 border border-amber-400/50 backdrop-blur-md p-2.5 sm:p-3 shadow-xl space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-mono-badge font-semibold uppercase tracking-wider text-amber-400">
                 Beacon #{nearbyLandmark.number}
               </span>
               {completedLandmarks.includes(nearbyLandmark.id) && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
                   <CheckCircle2 className="w-3 h-3" />
                   Sparked
                 </span>
               )}
             </div>
-            <div className="text-xs sm:text-sm font-bold text-slate-100 leading-snug">
+            <div className="text-xs font-bold text-slate-100 leading-snug">
               {nearbyLandmark.name}
             </div>
-            <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleToggleRide}
+                className="flex-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold text-[11px] inline-flex items-center justify-center gap-1 transition cursor-pointer"
+              >
+                <Compass className="w-3 h-3" />
+                Ride (R)
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -965,27 +1649,39 @@ export default function World3DView({
                     buildChallengeForLandmark(destination, nearbyLandmark)
                   )
                 }
-                className="w-full min-h-11 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+                className="flex-1 min-h-9 px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-[11px] inline-flex items-center justify-center gap-1 transition cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                Press E to Spark
+                <Sparkles className="w-3 h-3" />
+                Spark (E)
               </button>
               <a
                 href={nearbyLandmark.bookingUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full min-h-10 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium text-xs inline-flex items-center justify-center gap-1.5 transition"
+                className="min-h-9 px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium text-[11px] inline-flex items-center justify-center transition"
+                title="View on Maps"
               >
-                View on Maps
                 <ExternalLink className="w-3 h-3" />
               </a>
             </div>
           </div>
-        ) : (
-          <div className="hidden sm:block absolute bottom-4 right-4 z-10 px-3 py-1.5 rounded-full bg-slate-950/75 border border-slate-800 text-xs text-slate-300 backdrop-blur-sm pointer-events-none">
-            Walk near a glowing beacon &amp; press E to spark Group Spark
-          </div>
         )}
+
+        <CombatHud
+          me={localMe}
+          players={players}
+          nearbyPickup={nearbyPickup}
+          nearbyPlayer={nearbyPlayer}
+          feed={feed}
+          onAttack={handleAttack}
+          onPickup={handlePickup}
+          onGrabOrThrow={handleGrabOrThrow}
+          onBreakFree={handleBreakFree}
+          onHeal={handleHeal}
+          onEquipSlot={onEquipItem}
+          onRespawnNow={handleRespawnNow}
+          attackCooldown={attackCooldown}
+        />
       </div>
 
       {activeChallenge && (

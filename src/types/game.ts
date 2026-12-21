@@ -9,6 +9,58 @@ export interface QualitySettings {
   reducedMotion: boolean;
 }
 
+export type ItemKind = 'medkit' | 'bandage' | 'bat' | 'pistol' | 'smg' | 'shotgun';
+
+export interface NpcState {
+  id: string;
+  name: string;
+  color: string;
+  x: number;
+  z: number;
+  homeX: number;
+  homeZ: number;
+  facing: number;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  respawnAt: number | null;
+  lastHitAt?: number;
+  mood: 'chill' | 'flee' | 'bonk';
+}
+
+export interface ShotTracer {
+  id: string;
+  x: number;
+  z: number;
+  tx: number;
+  tz: number;
+  color: string;
+  ts: number;
+}
+
+export interface InventoryItem {
+  id: string;
+  kind: ItemKind;
+  name: string;
+  ammo?: number;
+  uses?: number;
+}
+
+export interface WorldPickup {
+  id: string;
+  kind: ItemKind;
+  name: string;
+  x: number;
+  z: number;
+  respawnAt?: number | null;
+}
+
+export interface FeedEntry {
+  id: string;
+  text: string;
+  ts: number;
+}
+
 export interface PlayerState {
   id: string;
   name: string;
@@ -19,6 +71,20 @@ export interface PlayerState {
   vy: number;
   facing: number;
   lastSeen: number;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  respawnAt: number | null;
+  inventory: InventoryItem[];
+  equippedId: string | null;
+  lastHitAt?: number;
+  lastAttackAt?: number;
+  knockVx?: number;
+  knockVz?: number;
+  knockTs?: number;
+  throwVy?: number;
+  carriedBy?: string | null;
+  carryingId?: string | null;
 }
 
 export type ChallengeType =
@@ -57,6 +123,10 @@ export interface RoomState {
   celebrationTick: number;
   lastEvent: RoomEvent | null;
   players: Record<string, PlayerState>;
+  pickups: Record<string, WorldPickup>;
+  npcs: Record<string, NpcState>;
+  lastShot?: ShotTracer | null;
+  feed: FeedEntry[];
   updatedAt: number;
 }
 

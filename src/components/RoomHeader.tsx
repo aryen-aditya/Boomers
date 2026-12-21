@@ -19,8 +19,10 @@ interface RoomHeaderProps {
   localPlayerId: string;
   players: PlayerState[];
   muted: boolean;
+  ambientEnabled: boolean;
   quality: QualitySettings;
   onToggleMute: () => void;
+  onToggleAmbient: () => void;
   onChangeQuality: (next: QualitySettings) => void;
   onLeave: () => void;
 }
@@ -31,8 +33,10 @@ export default function RoomHeader({
   localPlayerId,
   players,
   muted,
+  ambientEnabled,
   quality,
   onToggleMute,
+  onToggleAmbient,
   onChangeQuality,
   onLeave,
 }: RoomHeaderProps) {
@@ -165,6 +169,8 @@ export default function RoomHeader({
       {showGraphics && (
         <QualityMenu
           settings={quality}
+          ambientEnabled={ambientEnabled}
+          onToggleAmbient={onToggleAmbient}
           onChange={onChangeQuality}
           onClose={() => setShowGraphics(false)}
         />

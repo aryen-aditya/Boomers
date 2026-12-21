@@ -3,6 +3,8 @@ import type { QualitySettings, QualityTier } from '../types/game';
 
 interface QualityMenuProps {
   settings: QualitySettings;
+  ambientEnabled: boolean;
+  onToggleAmbient: () => void;
   onChange: (next: QualitySettings) => void;
   onClose: () => void;
 }
@@ -11,6 +13,8 @@ const TIERS: QualityTier[] = ['low', 'medium', 'high'];
 
 export default function QualityMenu({
   settings,
+  ambientEnabled,
+  onToggleAmbient,
   onChange,
   onClose,
 }: QualityMenuProps) {
@@ -94,6 +98,16 @@ export default function QualityMenu({
           onChange={(e) =>
             onChange({ ...settings, reducedMotion: e.target.checked })
           }
+          className="w-4 h-4 accent-amber-400"
+        />
+      </label>
+
+      <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer min-h-11 border-t border-slate-800 pt-2">
+        <span>Ambient Soundscape</span>
+        <input
+          type="checkbox"
+          checked={ambientEnabled}
+          onChange={onToggleAmbient}
           className="w-4 h-4 accent-amber-400"
         />
       </label>

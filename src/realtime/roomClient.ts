@@ -6,8 +6,29 @@ import {
   update,
   remove,
 } from 'firebase/database';
-import type { ChallengeState, PlayerState, RoomStage, RoomState } from '../types/game';
+import type {
+  ChallengeState,
+  NpcState,
+  PlayerState,
+  RoomStage,
+  RoomState,
+  WorldPickup,
+} from '../types/game';
 import { getRealtimeDb, isFirebaseConfigured } from './firebaseConfig';
+import {
+  applyBreakFree,
+  applyEquipItem,
+  applyFireWeapon,
+  applyGrabPlayer,
+  applyMeleeHit,
+  applyNpcHit,
+  applyPickupItem,
+  applyRespawnPlayer,
+  applyThrowPlayer,
+  applyUseHeal,
+  tickNpcRespawns,
+  tickPickupRespawns,
+} from './combatLogic';
 import {
   applyChallengeVote,
   applySelectPlace,
@@ -327,6 +348,117 @@ export class RoomClient {
       activeChallenge: null,
       updatedAt: Date.now(),
     }));
+  }
+
+  ensurePickups(pickups: Record<string, WorldPickup>): void {
+    this.transport.mutate((draft) => {
+      if (draft.pickups && Object.keys(draft.pickups).length > 0) {
+        return tickPickupRespawns(draft);
+      }
+      return {
+        ...draft,
+        pickups,
+        updatedAt: Date.now(),
+      };
+    });
+  }
+
+  tickPickups(): void {
+    this.transport.mutate((draft) => tickPickupRespawns(draft));
+  }
+
+  pickupItem(pickupId: string): void {
+    this.transport.mutate((draft) => applyPickupItem(draft, this.playerId, pickupId));
+  }
+
+  equipItem(itemId: string | null): void {
+    this.transport.mutate((draft) => applyEquipItem(draft, this.playerId, itemId));
+  }
+
+  meleeHit(targetId: string, knockX: number, knockZ: number): void {
+    this.transport.mutate((draft) =>
+      applyMeleeHit(draft, this.playerId, targetId, knockX, knockZ)
+    );
+  }
+
+  markAttack(): void {
+    this.transport.mutate((draft) => {
+      const me = draft.players[this.playerId];
+      if (!me || !me.alive) return draft;
+      return {
+        ...draft,
+        players: {
+          ...draft.players,
+          [this.playerId]: { ...me, lastAttackAt: Date.now() },
+        },
+        updatedAt: Date.now(),
+      };
+    });
+  }
+
+  useHeal(itemId?: string | null): void {
+    this.transport.mutate((draft) => applyUseHeal(draft, this.playerId, itemId));
+  }
+
+  respawnSelf(spawnX: number, spawnZ: number): void {
+    this.transport.mutate((draft) =>
+      applyRespawnPlayer(draft, this.playerId, spawnX, spawnZ)
+    );
+  }
+
+  grabPlayer(targetId: string): void {
+    this.transport.mutate((draft) => applyGrabPlayer(draft, this.playerId, targetId));
+  }
+
+  throwPlayer(vx: number, vy: number, vz: number): void {
+    this.transport.mutate((draft) => applyThrowPlayer(draft, this.playerId, vx, vy, vz));
+  }
+
+  breakFree(): void {
+    this.transport.mutate((draft) => applyBreakFree(draft, this.playerId));
+  }
+
+  ensureNpcs(npcs: Record<string, NpcState>): void {
+    this.transport.mutate((draft) => {
+      if (draft.npcs && Object.keys(draft.npcs).length > 0) {
+        return tickNpcRespawns(draft);
+      }
+      return { ...draft, npcs, updatedAt: Date.now() };
+    });
+  }
+
+  tickNpcs(): void {
+    this.transport.mutate((draft) => tickNpcRespawns(draft));
+  }
+
+  npcMeleeHit(npcId: string, damage: number, weaponLabel: string): void {
+    this.transport.mutate((draft) => {
+      const me = draft.players[this.playerId];
+      if (!me || !me.alive) return draft;
+      return applyNpcHit(draft, me.name, npcId, damage, Date.now(), weaponLabel);
+    });
+  }
+
+  fireWeapon(
+    originX: number,
+    originZ: number,
+    hitX: number,
+    hitZ: number,
+    targetKind: 'player' | 'npc' | 'none',
+    targetId: string | null
+  ): void {
+    this.transport.mutate((draft) =>
+      applyFireWeapon(
+        draft,
+        this.playerId,
+        originX,
+        originZ,
+        hitX,
+        hitZ,
+        targetKind,
+        targetId
+      )
+    );
   }
 
   destroy(): void {

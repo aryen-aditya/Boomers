@@ -56,13 +56,29 @@ export function createProceduralNormalMap(
   ctx.fillStyle = 'rgb(128,128,255)';
   ctx.fillRect(0, 0, 256, 256);
 
-  for (let i = 0; i < 650; i++) {
-    const x = (i * 53) % 256;
-    const y = (i * 97) % 256;
-    const nx = 110 + (i % 36);
-    const ny = 110 + ((i * 7) % 36);
+  // Broad organic soil/stone undulation
+  for (let i = 0; i < 120; i++) {
+    const x = (i * 67) % 256;
+    const y = (i * 113) % 256;
+    const r = 10 + (i % 18);
+    const nx = 114 + (i % 28);
+    const ny = 114 + ((i * 5) % 28);
+    const grad = ctx.createRadialGradient(x, y, 1, x, y, r);
+    grad.addColorStop(0, `rgba(${nx},${ny},255,0.45)`);
+    grad.addColorStop(1, 'rgba(128,128,255,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+
+  // Fine mineral grain micro-relief
+  for (let i = 0; i < 1100; i++) {
+    const x = (i * 53 + (i % 7) * 11) % 256;
+    const y = (i * 97 + (i % 13) * 5) % 256;
+    const nx = 104 + (i % 48);
+    const ny = 104 + ((i * 7) % 48);
+    const s = 2 + (i % 3);
     ctx.fillStyle = `rgb(${nx},${ny},255)`;
-    ctx.fillRect(x, y, 4, 4);
+    ctx.fillRect(x, y, s, s);
   }
 
   const tex = new THREE.CanvasTexture(c);
@@ -79,7 +95,7 @@ export function createStoneSlabTexture(
   anisotropy: number
 ): THREE.CanvasTexture {
   const [c, ctx] = makeCanvas(256);
-  ctx.fillStyle = '#334155';
+  ctx.fillStyle = '#253041';
   ctx.fillRect(0, 0, 256, 256);
 
   const base = new THREE.Color(baseHex);
@@ -95,14 +111,28 @@ export function createStoneSlabTexture(
   for (let r = 0; r < rows; r++) {
     const off = (r % 2) * (cw * 0.5);
     for (let col = -1; col <= cols; col++) {
-      const delta = ((r * 19 + col * 31) % 28) - 14;
+      const delta = ((r * 19 + col * 31) % 30) - 15;
+      const sx = col * cw + off + 3;
+      const sy = r * ch + 3;
+      const sw = cw - 6;
+      const sh = ch - 6;
       ctx.fillStyle = `rgb(${Math.min(255, Math.max(0, r0 + delta))}, ${Math.min(
         255,
         Math.max(0, g0 + delta)
       )}, ${Math.min(255, Math.max(0, b0 + delta))})`;
       ctx.beginPath();
-      ctx.roundRect(col * cw + off + 3, r * ch + 3, cw - 6, ch - 6, 5);
+      ctx.roundRect(sx, sy, sw, sh, 6);
       ctx.fill();
+
+      // Top-edge bevel highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.fillRect(sx + 4, sy + 2, sw - 8, 2.5);
+      // Bottom-edge ambient shadow
+      ctx.fillStyle = 'rgba(15,23,42,0.22)';
+      ctx.fillRect(sx + 4, sy + sh - 4, sw - 8, 3);
+      // Subtle speckle weathering
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+      ctx.fillRect(sx + ((r * 11 + col * 7) & 31) + 4, sy + ((r * 17) & 15) + 6, 6, 4);
     }
   }
 
@@ -155,6 +185,13 @@ export function buildTerrainAndPath(
       const slopeT = Math.min(1, (0.92 - ny) * 6);
       tmp.lerp(rock, slopeT);
     }
+    // Subtle AO darkening along the outer trail shoulders & riverbed
+    const roadDist = Math.abs(x - getRouteX(z));
+    if (roadDist > 2.4 && roadDist < 5.0) {
+      tmp.multiplyScalar(0.92);
+    } else if (hasWater && x < -10) {
+      tmp.multiplyScalar(0.84);
+    }
     colors[i * 3] = tmp.r;
     colors[i * 3 + 1] = tmp.g;
     colors[i * 3 + 2] = tmp.b;
@@ -165,9 +202,9 @@ export function buildTerrainAndPath(
   const groundMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
     normalMap,
-    normalScale: new THREE.Vector2(0.45, 0.45),
-    roughness: 0.9,
-    metalness: 0.03,
+    normalScale: new THREE.Vector2(0.58, 0.58),
+    roughness: 0.88,
+    metalness: 0.04,
   });
 
   const terrainMesh = new THREE.Mesh(geo, groundMat);

@@ -1,4 +1,5 @@
-import type { ChallengeState, PlayerState, RoomState } from '../types/game';
+import type { ChallengeState, FeedEntry, PlayerState, RoomState } from '../types/game';
+import { MAX_HP, normalizePlayerCombat } from './combatLogic';
 
 export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const PLAYER_COLORS = [
@@ -43,6 +44,10 @@ export function createDefaultRoomState(code: string, hostId: string): RoomState 
     celebrationTick: 0,
     lastEvent: null,
     players: {},
+    pickups: {},
+    npcs: {},
+    lastShot: null,
+    feed: [],
     updatedAt: Date.now(),
   };
 }
@@ -63,6 +68,12 @@ export function makeInitialPlayer(
     vy: 0,
     facing: Math.PI,
     lastSeen: now,
+    hp: MAX_HP,
+    maxHp: MAX_HP,
+    alive: true,
+    respawnAt: null,
+    inventory: [],
+    equippedId: null,
   };
 }
 
@@ -92,12 +103,25 @@ export function normalizeRoomState(
       }
     : null;
 
+  const rawPlayers = raw.players || {};
+  const players: Record<string, PlayerState> = {};
+  for (const [id, p] of Object.entries(rawPlayers)) {
+    if (p) players[id] = normalizePlayerCombat(p, id);
+  }
+  const feed: FeedEntry[] = Array.isArray(raw.feed)
+    ? raw.feed
+    : (Object.values(raw.feed || {}) as FeedEntry[]);
+
   return {
     ...base,
     ...raw,
     completedLandmarks,
     activeChallenge,
-    players: raw.players || {},
+    players,
+    pickups: raw.pickups || {},
+    npcs: raw.npcs || {},
+    lastShot: raw.lastShot ?? null,
+    feed,
   };
 }
 
@@ -109,6 +133,16 @@ export function pruneStalePlayers(
   for (const [id, p] of Object.entries(room.players || {})) {
     if (p && now - (p.lastSeen || 0) < PLAYER_TTL_MS) {
       active[id] = p;
+    }
+  }
+  // Clear stale grab/carry links if partner disconnected
+  for (const id of Object.keys(active)) {
+    const p = active[id];
+    if (p.carryingId && !active[p.carryingId]) {
+      active[id] = { ...p, carryingId: null };
+    }
+    if (p.carriedBy && !active[p.carriedBy]) {
+      active[id] = { ...active[id], carriedBy: null };
     }
   }
   const ids = Object.keys(active);
@@ -137,6 +171,9 @@ export function applySelectPlace(
       next.groupSpark = 0;
       next.completedLandmarks = [];
       next.activeChallenge = null;
+      next.pickups = {};
+      next.npcs = {};
+      next.lastShot = null;
     }
   }
   return next;

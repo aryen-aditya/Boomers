@@ -163,8 +163,45 @@ export function buildSkyAndAtmosphere(
   scene.add(cloudInst);
   disposables.push(cloudGeo, cloudMat);
 
+  // Subtle volumetric sun rays radiating toward the scenic trail (day/sunset only)
+  const rayMeshes: THREE.Mesh[] = [];
+  if (!look.hasStars) {
+    const rayGeo = new THREE.ConeGeometry(16, 86, 12, 1, true);
+    const rayMat = new THREE.MeshBasicMaterial({
+      color: look.sunColor,
+      transparent: true,
+      opacity: 0.065,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      fog: false,
+    });
+    const quat = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      sunDir.clone().normalize()
+    );
+    for (let i = 0; i < 3; i++) {
+      const ray = new THREE.Mesh(rayGeo, rayMat);
+      ray.position.set(
+        sunDir.x * 58 + (i - 1) * 18,
+        Math.max(22, sunDir.y * 54) - i * 2,
+        sunDir.z * 58 + (i - 1) * 10
+      );
+      ray.quaternion.copy(quat);
+      ray.rotateZ((i - 1) * 0.14);
+      scene.add(ray);
+      rayMeshes.push(ray);
+    }
+    disposables.push(rayGeo, rayMat);
+  }
+
   function updateSky(dt: number, timeSec: number) {
     skyMat.uniforms.uTime.value = timeSec;
+    if (rayMeshes.length > 0) {
+      const pulse = 0.055 + Math.sin(timeSec * 0.45) * 0.015;
+      const mat = rayMeshes[0].material as THREE.MeshBasicMaterial;
+      mat.opacity = pulse;
+    }
     for (let i = 0; i < cloudCount; i++) {
       const c = cloudPositions[i];
       c.x += dt * c.speed;
