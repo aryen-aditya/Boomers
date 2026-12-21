@@ -207,6 +207,22 @@ class LocalTransport implements RoomTransport {
   }
 }
 
+function stripUndefinedDeep<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return val;
+}
+
 class FirebaseTransport implements RoomTransport {
   private code: string;
   private playerId: string;
@@ -244,7 +260,7 @@ class FirebaseTransport implements RoomTransport {
       }
       room.players[player.id] = player;
       room.updatedAt = Date.now();
-      return room;
+      return stripUndefinedDeep(room);
     }).catch(() => {});
 
     this.heartbeatTimer = setInterval(() => {
@@ -261,7 +277,7 @@ class FirebaseTransport implements RoomTransport {
       const draft = pruneStalePlayers(
         normalizeRoomState(current as Partial<RoomState> | null, this.code, this.playerId)
       );
-      return updater(draft);
+      return stripUndefinedDeep(updater(draft));
     }).catch(() => {});
   }
 
